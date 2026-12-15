@@ -2,6 +2,11 @@
 
 # Bluefi
 
+## Web Flasher
+
+Flash Bluefi to an ESP32 directly from your browser, no Arduino IDE or esptool install needed: **[ncrosaki.github.io/BluefiInstaller](https://ncrosaki.github.io/BluefiInstaller/)**
+
+
 **[English](README.md) | [Español](README.es.md)**
 
 A custom ESP32 firmware and companion Python console for 2.4 GHz wireless security lab work: WiFi reconnaissance and deauthentication/beacon-spam attacks, plus Bluetooth/2.4 GHz band jamming via a pair of nRF24L01 radios. Built from scratch after the target hardware proved incompatible with the Marauder firmware.
