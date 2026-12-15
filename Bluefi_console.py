@@ -23,7 +23,13 @@ hex_chunks = []
 
 collecting_scan = False
 current_scan_rows = []
-accumulated_aps = {}  # bssid -> (idx, ch, rssi, bssid, ssid)
+accumulated_aps = {}  # bssid -> (idx, ch, rssi, bssid, ssid) -- SOLO para la vista EN VIVO (render_live_scan)
+# Filas del ULTIMO escaneo completado tal como las reporto el ESP32 (mismo
+# idx que el ESP32 tiene vigente ahora mismo para 'red <n>'). A diferencia
+# de accumulated_aps, esto NUNCA mezcla indices de escaneos distintos: se
+# reemplaza entero cada vez que un ciclo de escaneo termina.
+last_completed_block_rows = []
+last_completed_block_ts = None
 live_scan_mode = False
 scan_refresh_count = 0
 last_scan_time_str = "--:--:--"
@@ -36,6 +42,16 @@ live_client_mode = False
 
 current_ui_menu = "MAIN"  # "MAIN", "WIFI", "BT"
 menu_loaded_for_state = False
+# Modo de consola que el ESP32 reporta tener activo (ver 'modo'/NVS en el
+# firmware). True = SCRIPT: el ESP32 ya NO imprime los menus completos de
+# WIFI/BT automaticamente al entrar a esos modos, asi que este script no
+# debe forzarlos con 'menu'/'m' (eso reintroduciria el choque de menus que
+# el modo SCRIPT existe para evitar). False = NATIVO: comportamiento de
+# siempre, se espera y se fuerza si hace falta. Por defecto True (caso de
+# uso principal de este script), se corrige apenas se confirma el puerto.
+remote_script_mode = True
+MODE_STATUS_RE = re.compile(r"\[MODO\]\s+Activo:\s*(SCRIPT|NATIVO)", re.IGNORECASE)
+BLUEFI_ID_MODE_RE = re.compile(r"BLUEFI_ID_OK\s+(SCRIPT|NATIVO)", re.IGNORECASE)
 last_rendered_lines = 0
 # Si el ultimo bloque dibujado termino SIN salto de linea final (el cursor se
 # quedo pegado al final de la ultima linea, como el prompt mientras escribis),
@@ -520,44 +536,72 @@ def merge_scan_rows(rows):
     return list(accumulated_aps.values())
 
 
-def save_redes_to_txt():
-    """
-    Vuelca TODAS las redes acumuladas hasta ahora (accumulated_aps) a un
-    archivo .txt en disco (REDES_TXT_PATH), sobrescribiendolo cada vez. Se
-    llama automaticamente cada vez que se actualiza accumulated_aps (nueva
-    fila de scan, o cierre de un ciclo de escaneo), asi el archivo siempre
-    refleja el ultimo estado conocido, incluso si cierras el script.
+BLOCK_HEADER_PREFIX = "=== ESCANEO "
+BLOCK_HEADER_RE = re.compile(r"^=== ESCANEO (\S+ \S+) --- (\d+) red\(es\) ===$")
 
-    Se llama FUERA de cualquier 'with lock' que ya este sostenido por el
-    llamador (esta funcion toma su propio lock), para no anidar locks.
-    """
-    with lock:
-        rows = list(accumulated_aps.values())
-    try:
-        rows_sorted = sorted(rows, key=lambda r: int(r[0]))
-    except (ValueError, TypeError):
-        rows_sorted = rows
 
+def format_scan_block(rows, ts_str):
+    """
+    Da formato a UN bloque (un solo ciclo de escaneo), con los indices
+    EXACTAMENTE como los reporto el ESP32 para ese ciclo -- sin mezclar con
+    otros escaneos. Esto es lo que hace que el indice mostrado siga siendo
+    valido para 'red <n>' justo despues de leerlo.
+    """
     lines = [
-        f"Redes detectadas (actualizado: {time.strftime('%Y-%m-%d %H:%M:%S')}) - Total: {len(rows_sorted)}",
+        f"{BLOCK_HEADER_PREFIX}{ts_str} --- {len(rows)} red(es) ===",
         "IDX  CH   RSSI   BSSID              SSID",
         "----------------------------------------------------------------------",
     ]
-    for r in rows_sorted:
-        ssid_disp = r[4] if r[4] else "<OCULTA>"
-        lines.append(f"[{r[0]}]  {r[1]:<4} {r[2]:<6} {r[3]:<18} {ssid_disp}")
+    for idx, ch, rssi, bssid, ssid in rows:
+        ssid_disp = ssid if ssid else "<OCULTA>"
+        lines.append(f"[{idx}]  {ch:<4} {rssi:<6} {bssid:<18} {ssid_disp}")
+    return lines
 
+
+def append_scan_block_to_txt(rows, ts_str):
+    """
+    AGREGA (nunca sobrescribe) un bloque al final de REDES_TXT_PATH cuando
+    un ciclo de escaneo termina. El archivo en disco queda como historial
+    completo de TODO lo que se escaneo en la sesion (sirve como evidencia),
+    pero cada bloque conserva los indices tal como eran validos en ese
+    momento -- nunca se reindexan ni se mezclan entre si.
+    """
     try:
-        with open(REDES_TXT_PATH, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines) + "\n")
+        with open(REDES_TXT_PATH, "a", encoding="utf-8") as f:
+            f.write("\n".join(format_scan_block(rows, ts_str)) + "\n\n")
     except OSError:
         pass  # si no se pudo escribir (disco lleno, permisos, etc.), seguimos sin romper el flujo
+
+
+def read_last_block_from_txt():
+    """
+    Red de seguridad para cuando el script arranca de cero y 'redes' se
+    pide ANTES de haber escaneado nada en esta sesion (last_completed_block_rows
+    todavia vacio): relee el .txt en disco y devuelve el texto del ULTIMO
+    bloque que haya, o None si el archivo no existe o esta vacio.
+
+    Importante: ese bloque viene de una sesion anterior -- los indices que
+    muestra solo son validos en el ESP32 si no hubo otro escaneo desde
+    entonces (por ejemplo si el ESP32 no se reseteo). Se avisa de esto al
+    mostrarlo.
+    """
+    try:
+        with open(REDES_TXT_PATH, "r", encoding="utf-8") as f:
+            content = f.read()
+    except OSError:
+        return None
+    blocks = content.split(BLOCK_HEADER_PREFIX)
+    if len(blocks) < 2:
+        return None
+    return (BLOCK_HEADER_PREFIX + blocks[-1]).rstrip("\n").splitlines()
 
 
 def serial_reader(ser: serial.Serial):
     global capturing_hex, hex_chunks
     global collecting_scan, current_scan_rows, live_scan_mode, scan_refresh_count, last_scan_time_str, last_scan_ch, last_scan_mode
     global collecting_clients, current_client_rows, live_client_mode
+    global last_completed_block_rows, last_completed_block_ts
+    global remote_script_mode
     global current_ui_menu, menu_loaded_for_state, waiting_command_finish, last_rx_time
     global last_rendered_lines, last_block_no_newline
 
@@ -576,10 +620,16 @@ def serial_reader(ser: serial.Serial):
                 last_rx_time = time.monotonic()
                 if "MODO WIFI ACTIVADO" in stripped:
                     current_ui_menu = "WIFI"
-                    menu_loaded_for_state = False
+                    # Si el ESP32 esta en modo SCRIPT, ya NO va a imprimir el
+                    # menu completo de WIFI por su cuenta (ver scriptMode en
+                    # el firmware) -- se marca como "cargado" de una vez para
+                    # que menu_watcher no lo fuerce con 'menu'. En modo
+                    # NATIVO el menu si llega solo, asi que se sigue
+                    # esperando como antes.
+                    menu_loaded_for_state = remote_script_mode
                 elif "MODO BT / 2.4GHz ACTIVADO" in stripped:
                     current_ui_menu = "BT"
-                    menu_loaded_for_state = False
+                    menu_loaded_for_state = remote_script_mode
                 elif "REGRESANDO AL MENU PRINCIPAL" in stripped:
                     current_ui_menu = "MAIN"
                     # El banner de retorno YA es la confirmacion de que el
@@ -651,6 +701,15 @@ def serial_reader(ser: serial.Serial):
             if m_btch:
                 with lock:
                     bt_status["canal"] = m_btch.group(1).strip()
+
+            m_consmode = MODE_STATUS_RE.search(stripped)
+            if m_consmode:
+                # El ESP32 reporta esto al arrancar (si ya tenia modo
+                # guardado en NVS) y cada vez que el comando 'modo' termina
+                # de elegir uno nuevo -- asi se mantiene sincronizado en
+                # vivo, sin tener que reconectar el script.
+                with lock:
+                    remote_script_mode = (m_consmode.group(1).upper() == "SCRIPT")
 
             m_radio = RADIO_LINE_RE.search(stripped)
             if m_radio:
@@ -725,27 +784,36 @@ def serial_reader(ser: serial.Serial):
                     merged = list(accumulated_aps.values())
                 if is_live:
                     render_live_scan(merged, ch_disp, mode_disp, ref_num, ts_disp)
-                # Se vuelca a disco en CADA fila nueva (no solo al cerrar el
-                # ciclo de scan): asi el .txt en la maquina fisica queda al
-                # dia incluso si cortas el escaneo a mitad de camino.
-                save_redes_to_txt()
+                # Ya NO se vuelca a disco en cada fila: ahora se guarda UN
+                # bloque completo por ciclo de escaneo (ver abajo, en "Usa
+                # 'red <indice>'"), para que cada bloque guardado tenga
+                # indices consistentes entre si -- nunca una mezcla a medio
+                # escaneo.
                 continue
 
             if "Usa 'red <indice>'" in stripped:
                 with lock:
                     collecting_scan = False
                     merged = merge_scan_rows(current_scan_rows)
-                    current_scan_rows = []
                     scan_refresh_count += 1
                     last_scan_time_str = time.strftime("%H:%M:%S")
+                    # Snapshot de ESTE ciclo de escaneo exacto -- los indices
+                    # aqui son los que el ESP32 tiene vigentes AHORA MISMO
+                    # para 'red <n>'. Se reemplaza entero (nunca se mezcla
+                    # con bloques anteriores), a diferencia de accumulated_aps.
+                    last_completed_block_rows = list(current_scan_rows)
+                    last_completed_block_ts = last_scan_time_str
+                    current_scan_rows = []
                     is_live = live_scan_mode
                     ch_disp = last_scan_ch
                     mode_disp = last_scan_mode
                     ref_num = scan_refresh_count
                     ts_disp = last_scan_time_str
+                    block_rows = last_completed_block_rows
+                    block_ts = last_completed_block_ts
                 if is_live:
                     render_live_scan(merged, ch_disp, mode_disp, ref_num, ts_disp)
-                save_redes_to_txt()
+                append_scan_block_to_txt(block_rows, block_ts)
                 continue
 
             if stripped == "[CLIENTES DETECTADOS]":
@@ -1008,6 +1076,93 @@ def discover_serial_ports():
     return sorted(real_ports, key=lambda p: p.device)
 
 
+def confirm_bluefi_device(port_path, timeout=11.0, resend_every=1.0):
+    """
+    Verifica que el dispositivo que hay en 'port_path' es realmente un
+    ESP32 corriendo el firmware de Bluefi, antes de dar la conexion por
+    buena.
+
+    No basta con que el sistema operativo detecte "un puerto serie": eso
+    tambien lo es cualquier otra placa (Arduino, otro ESP32 de otro
+    proyecto, un conversor USB-serial de cualquier cosa). Si esa fuera la
+    unica logica, alguien con dos proyectos conectados a la vez podria
+    terminar hablandole por error al microcontrolador equivocado.
+
+    ADAPTADO al firmware con selector de modo + baud alternante: mientras
+    el ESP32 no tiene un modo de consola ya guardado en NVS (o se volvio a
+    abrir el selector con 'modo'), alterna su propio baud cada 5s entre
+    115200 y 921600. Esta sonda SIEMPRE abre el puerto a 921600 (BAUD fijo
+    de este script), asi que si el primer 'bluefi_id' cae justo en la
+    ventana de 115200, se pierde. En vez de mandarlo una sola vez y
+    esperar, se REENVIA cada `resend_every` segundos mientras se escucha:
+    asi, aunque el primer intento caiga en la ventana equivocada, el
+    siguiente reenvio (como mucho resend_every segundos despues) tiene
+    otra oportunidad de caer dentro de una ventana de 921600. `timeout`
+    por defecto (11s) cubre un ciclo completo de alternancia (10s) mas
+    margen, garantizando que se atrape al menos una ventana correcta
+    incluso en el peor caso (la sonda arranca justo al pasar a 115200).
+
+    Cuando el ESP32 YA tiene un modo fijo guardado (el caso normal tras el
+    primer uso), no hay alternancia: la confirmacion llega casi de
+    inmediato, en el primer o segundo reenvio.
+
+    Devuelve True solo si llega la respuesta fija 'BLUEFI_ID_OK'.
+
+    Nota: un firmware viejo (de antes de esta mejora) simplemente no va a
+    reconocer 'bluefi_id' y no va a responder nada -> esto devuelve False,
+    no lanza una excepcion. El llamador decide que hacer con ese caso
+    (avisar y preguntar, no bloquear de forma dura).
+
+    De paso, si el firmware responde con el modo de consola activo
+    ("BLUEFI_ID_OK SCRIPT"/"BLUEFI_ID_OK NATIVO"), actualiza
+    remote_script_mode YA, antes de que arranque ningun hilo de fondo. Asi
+    menu_watcher nunca llega a forzar un 'menu'/'m' de mas si el ESP32 ya
+    esta en modo SCRIPT desde antes de que este script se conectara. Un
+    firmware viejo (sin el sufijo) deja remote_script_mode en su valor por
+    defecto, sin romper nada.
+    """
+    global remote_script_mode
+    try:
+        probe = serial.Serial(port_path, BAUD, timeout=0.3)
+    except (serial.SerialException, OSError):
+        return False
+
+    try:
+        # Tiempo minimo para que el ESP32 este listo para leer/escribir
+        # (algunas placas se resetean solo con abrir el puerto serie).
+        time.sleep(0.3)
+        try:
+            probe.reset_input_buffer()
+        except Exception:
+            pass
+
+        deadline = time.monotonic() + timeout
+        next_send = 0.0  # se manda de una en la primera vuelta del while
+        buf = b""
+        while time.monotonic() < deadline:
+            now = time.monotonic()
+            if now >= next_send:
+                try:
+                    probe.write(b"bluefi_id\n")
+                    probe.flush()
+                except Exception:
+                    pass
+                next_send = now + resend_every
+            chunk = probe.read(256)
+            if chunk:
+                buf += chunk
+                if b"BLUEFI_ID_OK" in buf:
+                    m = BLUEFI_ID_MODE_RE.search(buf.decode("utf-8", errors="ignore"))
+                    if m:
+                        remote_script_mode = (m.group(1).upper() == "SCRIPT")
+                    return True
+        return False
+    except Exception:
+        return False
+    finally:
+        probe.close()
+
+
 def pick_serial_port():
     """
     Decide que puerto usar, pensado para que el programa "simplemente
@@ -1015,25 +1170,40 @@ def pick_serial_port():
     tenga que tocar el codigo:
 
       - Si se paso una ruta por linea de comandos (como ya se hacia
-        antes: `python3 Bluefi_console.py /dev/ttyUSB0`), se respeta tal
-        cual, sin escanear nada. Esto sigue andando exactamente igual que
-        siempre.
+        antes: `python3 Bluefi_console.py /dev/ttyUSB0`), se respeta esa
+        eleccion: es explicita, la hizo la persona a proposito. Aun asi
+        se intenta verificar con 'bluefi_id' y, si no se confirma, se
+        avisa (sin bloquear) por si el firmware todavia no tiene esta
+        mejora cargada.
       - Si NO se paso nada, se escanean los puertos serie conectados:
           * Ninguno encontrado -> se avisa y se sale (no hay nada a que
             conectarse; no tiene sentido adivinar una ruta).
-          * Uno solo -> se usa automaticamente, sin preguntar nada: es
-            el caso tipico (solo el ESP32 conectado).
-          * Varios -> se muestra un mini menu numerado para elegir cual
-            es el dispositivo correcto (por ejemplo, si tambien hay un
-            mouse/teclado inalambrico USB u otra placa conectada).
+          * Uno o mas -> en lugar de asumir que el unico puerto (o el
+            primero de la lista) es el ESP32 correcto, cada candidato se
+            prueba con 'bluefi_id' antes de confiar en el. Solo se
+            conecta automaticamente sin preguntar si la verificacion
+            confirma el dispositivo. Si no se puede confirmar ninguno
+            (por ejemplo el firmware es viejo, o el puerto que aparece es
+            de otro proyecto/otra placa), se avisa claramente y se deja
+            elegir a mano en vez de conectarse a ciegas.
 
-    Esto se ejecuta ANTES de abrir la conexion serie y ANTES de arrancar
-    cualquier hilo de fondo, asi que un simple input() bloqueante aca es
-    perfectamente seguro: todavia no hay nadie mas escribiendo a la
-    terminal que pueda chocar con el.
+    SALIDA MINIMA: con el firmware alternando baud durante el selector de
+    modo, cada candidato puede tardar hasta ~11s en confirmarse (ver
+    confirm_bluefi_device) -- no tiene sentido narrar puerto por puerto
+    mientras eso pasa, asi que solo se informa el resultado final: que
+    puerto quedo confirmado, o la lista a elegir si hace falta.
+
+    Esto se ejecuta ANTES de abrir la conexion serie definitiva y ANTES
+    de arrancar cualquier hilo de fondo, asi que un simple input()
+    bloqueante aca es perfectamente seguro: todavia no hay nadie mas
+    escribiendo a la terminal que pueda chocar con el.
     """
     if len(sys.argv) > 1:
-        return sys.argv[1]
+        manual_port = sys.argv[1]
+        if not confirm_bluefi_device(manual_port):
+            print(f"[PY] AVISO: {manual_port} no respondio como Bluefi (firmware viejo u otro dispositivo).")
+            print("[PY]        Como la ruta se indico a mano, se continua de todas formas.")
+        return manual_port
 
     ports = discover_serial_ports()
 
@@ -1044,16 +1214,41 @@ def pick_serial_port():
         print(f"[PY]   python3 {sys.argv[0]} COM3           (Windows)")
         sys.exit(1)
 
-    if len(ports) == 1:
-        chosen = ports[0].device
-        print(f"[PY] Puerto serie detectado: {chosen} ({ports[0].description}). Usando automaticamente.")
+    # Se prueba cada candidato con el comando de identificacion ANTES de
+    # decidir nada (sin narrar cada intento: ver nota de SALIDA MINIMA
+    # arriba). Nunca se confia en "es el unico puerto" ni en "es el
+    # primero de la lista" por si solo.
+    confirmed = []
+    for p in ports:
+        if confirm_bluefi_device(p.device):
+            confirmed.append(p.device)
+
+    if len(confirmed) == 1:
+        chosen = confirmed[0]
+        print(f"[PY] Puerto confirmado: {chosen}.")
         return chosen
 
-    print("[PY] Se encontraron varios puertos serie conectados:")
+    if len(confirmed) > 1:
+        print("[PY] Mas de un dispositivo respondio como Bluefi. Elegi cual usar:")
+        for i, dev in enumerate(confirmed, start=1):
+            print(f"  [{i}] {dev}")
+        while True:
+            choice = input("Elegi un numero de la lista (o escribi una ruta manual) > ").strip()
+            if not choice:
+                continue
+            if choice.isdigit() and 1 <= int(choice) <= len(confirmed):
+                return confirmed[int(choice) - 1]
+            return choice
+
+    # Ningun puerto se confirmo: no se conecta a ciegas a nada. Puede ser
+    # un firmware viejo (sin 'bluefi_id' todavia) o puede ser que el unico
+    # puerto visible sea de otro proyecto/otra placa distinta.
+    print("[PY] AVISO: ningun puerto respondio como un ESP32 con el firmware de Bluefi.")
+    print("[PY] Puertos serie detectados:")
     for i, p in enumerate(ports, start=1):
         print(f"  [{i}] {p.device}  -  {p.description}")
     while True:
-        choice = input("Elegi un numero de la lista (o escribi una ruta manual) > ").strip()
+        choice = input("Elegi un numero para conectarte de todas formas (o escribi una ruta manual) > ").strip()
         if not choice:
             continue
         if choice.isdigit() and 1 <= int(choice) <= len(ports):
@@ -1095,9 +1290,10 @@ def main():
     # imprimir esto primero (sin hilos corriendo todavia que puedan
     # interferir) y recien despues arrancar los hilos, se elimina esa
     # carrera de raiz.
+    with lock:
+        detected_mode = "SCRIPT" if remote_script_mode else "NATIVO"
     startup_lines = [
-        f"[PY] Conectado a {port} @ {BAUD}. Escribe 'q' o 'exit' para salir.",
-        f"[PY] Comando 'redes' muestra el listado completo de redes vistas (guardado en {REDES_TXT_PATH}), con scroll normal.",
+        f"[PY] Conectado a {port} @ {BAUD} ({detected_mode}). 'exit' para salir, 'modo' para cambiar.",
     ]
     with lock:
         waiting_command_finish = True
@@ -1164,36 +1360,56 @@ def main():
                 continue
 
             if low in ("redes", "redlist", "aps"):
-                # Comando LOCAL: no se envia nada al ESP32. Lee el archivo
-                # REDES_TXT_PATH (que save_redes_to_txt() mantiene al dia
-                # cada vez que llega una red nueva del escaneo) y lo imprime
-                # con emit(), es decir, como texto normal con salto de linea
-                # -- NO como el bloque "en vivo" de redraw_block(), que se
-                # autoborra en cada refresco.
+                # Comando LOCAL: no se envia nada al ESP32. Muestra SOLO el
+                # ULTIMO ciclo de escaneo completado (last_completed_block_rows),
+                # nunca una mezcla de escaneos distintos -- asi el indice que
+                # ves aca siempre es el mismo que el ESP32 tiene vigente
+                # ahora mismo para 'red <n>'.
                 #
-                # FIX (no se podia hacer scroll hacia atras para ver toda la
-                # lista): aunque esto se imprime "normal", la barra de
-                # estado fija (WIFI/BT) mantiene una REGION DE SCROLL
-                # reservada (DECSTBM, filas 3 en adelante -- ver
-                # enable_status_region()). Con esa region activa, muchas
-                # terminales NO agregan al historial real (scrollback) lo
-                # que se "cae" por arriba de esa region, asi que por mas
-                # que la impresion sea normal, jamas quedaba disponible
-                # para scrollear hacia atras. La solucion es soltar la
-                # region por completo ANTES de imprimir el listado (asi
-                # vuelve a ser scroll de pantalla completa, que si entra al
-                # historial real) y reactivarla DESPUES.
-                try:
-                    with open(REDES_TXT_PATH, "r", encoding="utf-8") as f:
-                        content = f.read().splitlines()
-                except OSError:
-                    content = ["(Aun no hay redes guardadas; usa 'scan' primero)"]
+                # FIX (bug real reportado): antes esto leia el .txt completo,
+                # que mezclaba el idx MAS RECIENTE conocido por cada BSSID
+                # sin importar de que escaneo viniera -- si entre dos
+                # escaneos el ESP32 reordeno los resultados (cosa que hace
+                # seguido, por RSSI), el numero que aparecia aca ya no
+                # correspondia a lo que 'red <n>' iba a seleccionar.
+                #
+                # El .txt en disco (REDES_TXT_PATH) sigue siendo un historial
+                # COMPLETO y append-only de todos los escaneos de la sesion
+                # (sirve como evidencia/historial); 'redes' solo te ahorra
+                # tener que abrirlo para ver el ultimo.
+                with lock:
+                    rows = list(last_completed_block_rows)
+                    ts = last_completed_block_ts
+                from_disk = False
+                if not rows:
+                    # Nada escaneado todavia EN ESTA sesion del script (por
+                    # ejemplo si se acaba de arrancar). Se cae al ultimo
+                    # bloque que haya en el .txt, con aviso de que puede
+                    # estar desactualizado si el ESP32 ya escaneo de nuevo
+                    # desde que se escribio.
+                    disk_block = read_last_block_from_txt()
+                    from_disk = disk_block is not None
 
                 was_bar_active = BAR_ACTIVE
                 if was_bar_active:
                     disable_status_region()
 
-                emit(new_lines=["=== REDES DETECTADAS (listado completo, guardado en disco) ==="] + content)
+                if rows:
+                    content = format_scan_block(rows, ts)
+                    header = [f"=== ULTIMO ESCANEO ({ts}) -- indices vigentes para 'red <n>' ==="]
+                elif from_disk:
+                    content = disk_block
+                    header = [
+                        "=== ULTIMO ESCANEO GUARDADO EN DISCO (de una sesion anterior) ===",
+                        "[PY] AVISO: si el ESP32 ya escaneo de nuevo desde entonces, estos indices",
+                        "[PY]        pueden no coincidir. Haz 'scan' para refrescar antes de 'red <n>'.",
+                    ]
+                else:
+                    header = []
+                    content = ["(Aun no hay redes guardadas; usa 'scan' primero)"]
+
+                emit(new_lines=header + content +
+                     [f"[PY] Historial completo de todos los escaneos de la sesion: {REDES_TXT_PATH}"])
 
                 if was_bar_active:
                     # Empuja el cursor hasta el fondo REAL de la terminal

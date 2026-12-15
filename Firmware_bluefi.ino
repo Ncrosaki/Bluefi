@@ -5,6 +5,7 @@
 #include <SPIFFS.h>
 #include <SPI.h>
 #include "RF24.h"
+#include <Preferences.h>
 
 // Pines soldados:
 // HSPI (Mod1): CE=16, CSN=15, SCK=14, MOSI=13, MISO=12
@@ -13,8 +14,17 @@
 enum MainMenuMode {
   MAIN_MENU_SELECT = 0,
   MAIN_WIFI = 1,
-  MAIN_BT = 2
+  MAIN_BT = 2,
+  MAIN_MODE_SELECT = 3
 };
+
+// --- Modo de consola (que sistema "carga" los menus) ---
+// Se guarda en NVS (Preferences) para que, una vez elegido, persista entre
+// reinicios SIN volver a preguntar. Se puede recambiar en caliente con el
+// comando 'modo' (desde el menu principal, WIFI o BT), sin reflashear.
+Preferences prefs;
+bool scriptMode = false;      // true = Script Python manda los menus; false = consola nativa del ESP32
+bool modeConfigured = false;  // true si ya hay una preferencia guardada en NVS
 
 struct ClientEntry {
   uint8_t mac[6];
@@ -42,6 +52,19 @@ const uint32_t AUTO_SCAN_INTERVAL_MS = 4000;
 bool autoListRunning = false;
 uint32_t lastAutoListMs = 0;
 const uint32_t AUTO_LIST_INTERVAL_MS = 2000;  // refresco cada 2s
+
+// --- Baud alternante durante el selector de modo de consola ---
+// Mientras currentMainMode == MAIN_MODE_SELECT y nadie respondio todavia,
+// no se sabe de antemano en que baud esta escuchando quien se conecto: un
+// monitor serie generico suele abrir a 115200, mientras que
+// Bluefi_console.py SIEMPRE abre a 921600 (BAUD fijo en el script). Para
+// que cualquiera de los dos pueda leer la pregunta sin adivinar, el ESP32
+// alterna la UART cada BAUD_ALT_INTERVAL_MS, reimprimiendo la pregunta en
+// cada cambio. Apenas se elige una opcion, el baud queda FIJO en el que
+// corresponde (115200 nativo/CLI/web, 921600 script) y la alternancia para.
+uint32_t currentBaud = 921600;  // debe coincidir con el Serial.begin() de setup()
+uint32_t lastBaudSwitchMs = 0;
+const uint32_t BAUD_ALT_INTERVAL_MS = 5000;  // 5s por ventana
 
 bool deauthRunning = false;
 uint32_t lastDeauthMs = 0;
@@ -151,13 +174,6 @@ void snifferCb(void *buf, wifi_promiscuous_pkt_type_t type) {
 
   wifiPacketCounter++;
 
-  // --- MEJORA: filtrar por BSSID objetivo antes de grabar al pcap ---
-  // Antes se grababa TODO paquete promiscuo que pasara por el canal,
-  // incluyendo redes vecinas del laboratorio. Ahora, si hay una red
-  // seleccionada (hasTargetBssid), solo se graba trafico donde el
-  // AP objetivo aparece como addr1, addr2 o addr3 de la cabecera 802.11.
-  // Esto reduce el tamano del .pcap (vuelca mas rapido por serie) y
-  // deja una captura mas relevante para el analisis de la Actividad 2.
   if (wifiPcapRecording && wifiPcapFile) {
     bool relevant = true;
     if (hasTargetBssid) {
@@ -467,9 +483,6 @@ void printClients() {
   }
 }
 
-// Refresco automatico del listado de clientes, mismo patron que stepAutoScan():
-// cada AUTO_LIST_INTERVAL_MS reimprime "[CLIENTES DETECTADOS]" + filas, lo cual
-// el script de Python reconoce como un bloque nuevo y redibuja en vivo.
 void stepAutoList() {
   if (currentMainMode != MAIN_WIFI || !autoListRunning || deauthRunning) {
     return;
@@ -480,10 +493,6 @@ void stepAutoList() {
   }
 }
 
-// Linea de estado compacta: red/BSSID/canal seleccionados, cliente seleccionado
-// y que esta activo en este momento (deauth, beacon, auto-scan, auto-list, etc).
-// Se reimprime despues de cada comando WIFI para no perder el hilo de en que
-// estado quedo todo, sin necesidad de navegar submenus.
 void printWifiStatusLine() {
   char bssidStr[18] = "--";
   if (hasTargetBssid) formatMac(targetBssid, bssidStr, sizeof(bssidStr));
@@ -607,6 +616,7 @@ void printWifiMenu() {
   Serial.println();
   Serial.println(" [SISTEMA]");
   Serial.println("  menu          -> Mostrar este menu");
+  Serial.println("  modo          -> Cambiar modo de consola (Script / ESP32 nativo)");
   Serial.println("  z             -> Volver al menu principal (BT / WIFI)");
   Serial.println("================================================");
 }
@@ -616,6 +626,13 @@ void handleWifiCommand(String cmd) {
   if (cmd.length() == 0) return;
   String low = cmd;
   low.toLowerCase();
+
+  if (low == "modo") {
+    stopAllWifi();
+    Serial.println("\n>>> SALIENDO DE WIFI PARA CAMBIAR MODO DE CONSOLA <<<");
+    promptConsoleMode();
+    return;
+  }
 
   if (low == "z") {
     stopAllWifi();
@@ -715,14 +732,6 @@ void handleWifiCommand(String cmd) {
   }
 }
 
-// --- CORRECCION: configRadio ya NO arranca la portadora constante aqui. ---
-// Antes, startConstCarrier() se llamaba dentro de configRadio(), lo que
-// significaba que el jamming empezaba a transmitir apenas se inicializaban
-// las radios (es decir, apenas se entraba al menu BT), sin que el usuario
-// hubiera elegido modo 1 o 2 todavia. Ahora configRadio() solo deja las
-// radios configuradas y listas, pero SIN transmitir. La transmision se
-// activa explicitamente en los comandos '1' y '2', y se detiene de verdad
-// con 's' (ver stopAllBt() y processBtLine()).
 bool configRadio(RF24 &radio, SPIClass *bus, const char *nombre, bool quiet = false) {
   if (!radio.begin(bus)) {
     if (!quiet) {
@@ -745,7 +754,6 @@ bool configRadio(RF24 &radio, SPIClass *bus, const char *nombre, bool quiet = fa
   radio.setPALevel(RF24_PA_MAX, true);
   radio.setDataRate(RF24_2MBPS);
   radio.setCRCLength(RF24_CRC_DISABLED);
-  // NOTA: ya no se llama startConstCarrier() aqui.
   return true;
 }
 
@@ -770,49 +778,11 @@ void setBothBtChannels(byte ch) {
   }
 }
 
-// --- CORRECCION: ahora si apaga la transmision de verdad, Y deja la PLL en
-// un estado limpio para el PROXIMO ataque. ---
-//
-// Antes stopAllBt() solo ponia btJammingActive = false, lo cual detenia el
-// barrido de canales (stepBtModeOne/Two dejaban de llamarse) pero las
-// radios nRF24 seguian transmitiendo portadora constante en el ultimo canal
-// donde quedaron, porque nunca se llamaba stopConstCarrier(). Esto hacia
-// que el jamming nunca se apagara realmente hasta reiniciar el ESP32.
-//
-// FIX adicional (bug de sesion unica): stopConstCarrier() de la libreria
-// RF24 limpia los bits CONT_WAVE/FORCE_PLL del registro RF_SETUP y RECIEN
-// DESPUES baja CE — al reves de lo que pide el datasheet del nRF24L01 para
-// salir limpio de onda continua (CE deberia bajarse primero). En varios
-// clones nRF24 esto deja la maquina de estados de la PLL "pegada" en modo
-// de onda continua aunque los registros digan que esta apagada: el primer
-// startConstCarrier() de la sesion funciona porque la PLL arranca de un
-// estado limpio (tras configRadio()), pero despues de un ciclo start->stop
-// el siguiente startConstCarrier() ya no logra re-engancharla. Por eso el
-// ataque 2 (o el 1) solo funcionaba una vez por sesion y hacia falta
-// resetear el ESP32 fisicamente.
-//
-// Un power-cycle logico simple (powerDown + powerUp) saca al chip del
-// atasco, pero lo deja a medio enganchar: el barrido vuelve a transmitir
-// pero con menos potencia/mas ruidoso que la primera vez, en vez de
-// portadora limpia a maxima potencia. En cambio, reconfigurar el radio por
-// completo (el mismo begin() + todos los parametros que configRadio() hace
-// al entrar a BT por primera vez) reescribe TODOS los registros relevantes,
-// incluyendo el nivel de potencia (setPALevel(RF24_PA_MAX,...)), en vez de
-// solo tocar el bit PWR_UP del registro CONFIG. Eso reproduce el estado
-// real de "recien encendido" en cada 'stop', sin perder tiempo con un
-// reset fisico del ESP32. Se llama en modo silencioso (quiet=true) para no
-// repetir "[OK] ... listo." cada vez que se hace stop/arranca de nuevo.
 void stopAllBt() {
   btJammingActive = false;
   if (radiosInitialized) {
     radioHSPI.stopConstCarrier();
     radioVSPI.stopConstCarrier();
-    // Mismos delay(200) de asentamiento que usa initRadiosOnce() en el
-    // arranque original, antes de cada reconfig. Sin estas pausas, el
-    // reinicio queda "apurado" respecto al arranque real y podria dejar
-    // el oscilador/PLL en un estado levemente menos estable, lo que
-    // explicaria una pequeña diferencia de potencia remanente frente al
-    // primerisimo arranque, aun con los registros logicamente iguales.
     delay(200);
     configRadio(radioHSPI, spiHSPI, "HSPI (Mod1)", true);
     delay(200);
@@ -858,6 +828,7 @@ void printBtMenu() {
   Serial.println("  [r] Verificar tarjetas nRF24 (HSPI / VSPI)");
   Serial.println("  [z] Volver al menu principal (BT / WIFI)");
   Serial.println("  [m] Mostrar este menu");
+  Serial.println("  modo (palabra completa) -> Cambiar modo de consola (Script / ESP32 nativo)");
   Serial.println("==================================");
 }
 
@@ -870,9 +841,6 @@ void printBtStatus() {
   Serial.println(btChannel);
 }
 
-// Verifica si cada modulo nRF24 responde por SPI (isChipConnected lee un
-// registro de solo-escritura/lectura conocido y compara, asi que si el chip
-// no esta bien soldado o el bus esta mal cableado, devuelve false).
 void printRadioStatus() {
   Serial.println("\n[ESTADO TARJETAS nRF24]");
   if (!radiosInitialized) {
@@ -890,6 +858,15 @@ void processBtLine(String line) {
   line.trim();
   if (line.length() == 0) return;
 
+  String lowFull = line;
+  lowFull.toLowerCase();
+  if (lowFull == "modo") {
+    stopAllBt();
+    Serial.println("\n>>> SALIENDO DE BT PARA CAMBIAR MODO DE CONSOLA <<<");
+    promptConsoleMode();
+    return;
+  }
+
   for (size_t i = 0; i < line.length(); i++) {
     char cmd = line.charAt(i);
     switch (cmd) {
@@ -901,25 +878,11 @@ void processBtLine(String line) {
         Serial.println("Selecciona 'w' para WIFI o 'b' para BT.");
         return;
       case '1':
-        // FIX (potencia inconsistente al apilar '1'/'2' sin 's' en medio):
-        // startConstCarrier() de la libreria RF24 llama internamente a
-        // toggleFeatures() CADA VEZ que se invoca (en nRF24L01+). Como
-        // toggleFeatures() es un toggle de verdad, si se llama un numero
-        // impar de veces sin pasar por un stop/reinit en medio, el
-        // registro FEATURE queda en el estado contrario al esperado y el
-        // truco interno de forzar 250kbps para la portadora continua no
-        // se aplica igual -> barrido mas debil/ruidoso que la primera vez.
-        // Por eso, si ya habia un barrido activo, lo detenemos y
-        // reconfiguramos limpio (stopAllBt(), el mismo reinit completo
-        // que usa 's') ANTES de arrancar el nuevo modo, en vez de apilar
-        // un startConstCarrier() sobre otro ya en curso.
         if (btJammingActive) {
           stopAllBt();
         }
         btMode = 1;
         btJammingActive = true;
-        // CORRECCION: la transmision solo arranca aqui, al elegir modo,
-        // no automaticamente al inicializar las radios.
         if (radiosInitialized) {
           radioHSPI.startConstCarrier(RF24_PA_MAX, btChannel);
           radioVSPI.startConstCarrier(RF24_PA_MAX, btChannel);
@@ -927,8 +890,6 @@ void processBtLine(String line) {
         Serial.println(">>> ACTIVO: Barrido BT/2.4GHz MODO 1 (canales 0-14) <<<");
         break;
       case '2':
-        // Ver el comentario detallado junto al caso '1' de arriba: mismo
-        // fix, para no apilar startConstCarrier() sobre un barrido ya activo.
         if (btJammingActive) {
           stopAllBt();
         }
@@ -942,19 +903,11 @@ void processBtLine(String line) {
         break;
       case 's':
       case 'S':
-        // CORRECCION: unificado con stopAllBt(), que ahora ademas de
-        // detener la portadora constante hace un power-cycle logico de
-        // los nRF24 para que el PROXIMO '1'/'2' vuelva a enganchar la PLL
-        // (ver el comentario detallado sobre stopAllBt() mas arriba).
         stopAllBt();
         Serial.println(">>> DETENIDO: Barrido BT/2.4GHz APAGADO (OFF) <<<");
         break;
       case 'e':
       case 'E':
-        // Ya no hace falta imprimir aqui: la linea de estado se imprime
-        // automaticamente al final de CUALQUIER comando BT (ver el bloque
-        // tras este for), igual que printWifiStatusLine() en WIFI. Se deja
-        // el caso explicito solo para no romper el comando documentado.
         break;
       case 'r':
       case 'R':
@@ -972,14 +925,6 @@ void processBtLine(String line) {
     }
   }
 
-  // FIX (barra de estado BT no se actualizaba sola): antes, printBtStatus()
-  // solo se llamaba con 'e' o al entrar al menu BT por primera vez, asi que
-  // el script Python (que solo cachea lo ultimo que recibio por [ESTADO])
-  // se quedaba con el color/estado viejo hasta que pedias 'e' a mano. Ahora
-  // se reimprime el estado al final de CUALQUIER comando BT (si seguimos
-  // en modo BT, es decir que no se salio con 'z'), igual que ya hace
-  // handleWifiCommand() con printWifiStatusLine() al final de cada comando
-  // WIFI. Asi la barra de estado se actualiza sola en vivo tambien en BT.
   if (currentMainMode == MAIN_BT) {
     printBtStatus();
   }
@@ -991,7 +936,9 @@ void enterWifiMode() {
   WiFi.mode(WIFI_STA);
   WiFi.disconnect(true);
   Serial.println("\n>>> MODO WIFI ACTIVADO <<<");
-  printWifiMenu();
+  if (!scriptMode) {
+    printWifiMenu();
+  }
 }
 
 void enterBtMode() {
@@ -999,21 +946,135 @@ void enterBtMode() {
   currentMainMode = MAIN_BT;
   Serial.println("\n>>> MODO BT / 2.4GHz ACTIVADO <<<");
   initRadiosOnce();
-  printBtMenu();
+  if (!scriptMode) {
+    printBtMenu();
+  }
   printBtStatus();
   printRadioStatus();
+}
+
+void printMainMenu() {
+  Serial.println("  [w] Modo WIFI");
+  Serial.println("  [b] Modo BT / 2.4GHz");
+  Serial.println("  [modo] Elegir modo de consola (Script Python / ESP32 nativo)");
+  Serial.print("Selecciona opcion (w / b / modo): ");
+}
+
+// --- Helper de baud en caliente ---
+// Cambia la UART al baud indicado sin tocar pines ni reiniciar el resto
+// del firmware. Serial.flush() vacia lo pendiente de TX en el baud viejo
+// antes de reconfigurar el divisor. Si tu core ESP32-Arduino es muy
+// antiguo y no tiene updateBaudRate(), cambia esa linea por
+// Serial.begin(baud); (funciona igual, solo reinicia algo mas de estado).
+void setConsoleBaud(uint32_t baud) {
+  if (currentBaud == baud) return;
+  Serial.flush();
+  Serial.updateBaudRate(baud);
+  currentBaud = baud;
+}
+
+void printConsoleModeOptions(bool isRetry) {
+  if (isRetry) {
+    Serial.println("\n=== MODO DE CONSOLA (sigue esperando tu respuesta) ===");
+  } else {
+    Serial.println("\n=== MODO DE CONSOLA ===");
+  }
+  Serial.printf("(transmitiendo ahora a %lu baud; alterna cada %lus mientras no respondas)\n",
+                (unsigned long)currentBaud, (unsigned long)(BAUD_ALT_INTERVAL_MS / 1000));
+  Serial.println("  [1] Usar el script Python (Bluefi_console.py) -> fija el baud en 921600");
+  if (!isRetry) {
+    Serial.println("      -> Menus completos del ESP32 suprimidos (el script");
+    Serial.println("         ya los conoce); pedilos a mano con 'menu'/'m' si hace falta.");
+  }
+  Serial.println("  [2] Usar la consola/menus propios del ESP32 -> fija el baud en 115200");
+  if (!isRetry) {
+    Serial.println("      -> Para cualquier otro monitor serie (p.ej. la consola");
+    Serial.println("         de tu pagina de flasheo). Menus completos automaticos.");
+  }
+  Serial.print("Selecciona opcion (1/2): ");
+}
+
+// Abre el selector de modo de consola. Se llama al primer arranque (NVS
+// vacia), o en cualquier momento con el comando 'modo' desde MAIN, WIFI o
+// BT -- en esos dos ultimos casos el llamador ya detuvo cualquier ataque
+// en curso (stopAllWifi()/stopAllBt()) antes de esto, por seguridad.
+//
+// Arranca la ventana alternante en 115200 (primera mitad del ciclo, como
+// se pidio): quien abra un monitor generico sin configurar nada especial
+// tiene una ventana de 5s para verla antes de que salte a 921600.
+void promptConsoleMode() {
+  currentMainMode = MAIN_MODE_SELECT;
+  setConsoleBaud(115200);
+  lastBaudSwitchMs = millis();
+  printConsoleModeOptions(false);
+}
+
+void reprintConsoleModePrompt() {
+  lastBaudSwitchMs = millis();
+  printConsoleModeOptions(true);
+}
+
+// Reintento automatico + alternancia de baud: si nadie respondio en
+// BAUD_ALT_INTERVAL_MS, se cambia el baud de la UART al otro valor y se
+// reimprime la pregunta de una, sin que el usuario tenga que escribir nada.
+void stepModePromptRetry() {
+  if (currentMainMode != MAIN_MODE_SELECT) return;
+  if (millis() - lastBaudSwitchMs >= BAUD_ALT_INTERVAL_MS) {
+    uint32_t nextBaud = (currentBaud == 115200) ? 921600 : 115200;
+    setConsoleBaud(nextBaud);
+    reprintConsoleModePrompt();
+  }
+}
+
+void processModeSelectLine(String line) {
+  line.trim();
+  if (line.length() == 0) return;
+  String low = line;
+  low.toLowerCase();
+  if (low == "m" || low == "menu") {
+    reprintConsoleModePrompt();
+    return;
+  }
+  char c = line.charAt(0);
+  if (c == '1') {
+    scriptMode = true;
+    setConsoleBaud(921600);  // fijo para el script Python: ya no alterna
+  } else if (c == '2') {
+    scriptMode = false;
+    setConsoleBaud(115200);  // fijo para consola nativa/CLI/web: ya no alterna
+  } else {
+    Serial.println("[AVISO] Opcion invalida. Escribe 1 o 2 (o 'm' para ver la pregunta otra vez).");
+    reprintConsoleModePrompt();
+    return;  // se queda en el selector esperando una respuesta valida
+  }
+  prefs.putBool("scriptMode", scriptMode);
+  modeConfigured = true;
+  Serial.printf("[MODO] Guardado en NVS: %s @ %lu baud (persiste tras reinicios; usa 'modo' para cambiarlo sin reflashear)\n",
+                scriptMode ? "SCRIPT" : "NATIVO", (unsigned long)currentBaud);
+  currentMainMode = MAIN_MENU_SELECT;
+  Serial.println();
+  Serial.println("==========================================");
+  Serial.println("      MENU PRINCIPAL - LAB 2.4 GHz");
+  Serial.println("==========================================");
+  printMainMenu();
 }
 
 void processMainMenuLine(String line) {
   line.trim();
   if (line.length() == 0) return;
-  char c = tolower(line.charAt(0));
+  String low = line;
+  low.toLowerCase();
+  if (low == "modo") {
+    promptConsoleMode();
+    return;
+  }
+  char c = low.charAt(0);
   if (c == 'w') {
     enterWifiMode();
   } else if (c == 'b') {
     enterBtMode();
   } else {
-    Serial.println("[AVISO] Elige 'w' para WIFI o 'b' para BT.");
+    Serial.println("[AVISO] Elige 'w' para WIFI, 'b' para BT, o 'modo' para elegir modo de consola.");
   }
 }
 
@@ -1021,17 +1082,31 @@ void setup() {
   esp_bt_controller_deinit();
   WiFi.mode(WIFI_OFF);
 
-  // MEJORA: baudrate subido de 115200 a 921600 (8x) para que el volcado
-  // de 'hex' tarde mucho menos. Recuerda cambiar BAUD en el script de
-  // Python a 921600 tambien, o no se entenderan.
-  Serial.begin(921600);
+  // Arranca a 921600 (coincide con currentBaud inicial = 921600). Si no
+  // hay modo guardado en NVS, promptConsoleMode() lo bajara a 115200 para
+  // la primera ventana del selector.
+  Serial.begin(currentBaud);
   delay(800);
+
+  prefs.begin("bluefi", false);
+  modeConfigured = prefs.isKey("scriptMode");
+  if (modeConfigured) {
+    scriptMode = prefs.getBool("scriptMode", false);
+  }
+
   Serial.println("\n==========================================");
   Serial.println("      MENU PRINCIPAL - LAB 2.4 GHz");
-  Serial.println("  [w] Modo WIFI");
-  Serial.println("  [b] Modo BT / 2.4GHz");
   Serial.println("==========================================");
-  Serial.print("Selecciona opcion (w / b): ");
+
+  if (!modeConfigured) {
+    Serial.println("[PRIMER ARRANQUE] Todavia no hay un modo de consola guardado en NVS.");
+    promptConsoleMode();
+  } else {
+    setConsoleBaud(scriptMode ? 921600 : 115200);  // fija el baud guardado, sin alternar
+    Serial.printf("[MODO] Activo: %s @ %lu baud (guardado en NVS; usa 'modo' para cambiarlo sin reflashear)\n",
+                  scriptMode ? "SCRIPT" : "NATIVO", (unsigned long)currentBaud);
+    printMainMenu();
+  }
 }
 
 void loop() {
@@ -1040,8 +1115,12 @@ void loop() {
     char c = Serial.read();
     if (c == '\n' || c == '\r') {
       if (rxBuffer.length() > 0) {
-        if (currentMainMode == MAIN_MENU_SELECT) {
+        if (rxBuffer.equalsIgnoreCase("bluefi_id")) {
+          Serial.printf("BLUEFI_ID_OK %s\n", scriptMode ? "SCRIPT" : "NATIVO");
+        } else if (currentMainMode == MAIN_MENU_SELECT) {
           processMainMenuLine(rxBuffer);
+        } else if (currentMainMode == MAIN_MODE_SELECT) {
+          processModeSelectLine(rxBuffer);
         } else if (currentMainMode == MAIN_WIFI) {
           handleWifiCommand(rxBuffer);
         } else if (currentMainMode == MAIN_BT) {
@@ -1052,6 +1131,10 @@ void loop() {
     } else {
       rxBuffer += c;
     }
+  }
+
+  if (currentMainMode == MAIN_MODE_SELECT) {
+    stepModePromptRetry();
   }
 
   if (currentMainMode == MAIN_WIFI) {
