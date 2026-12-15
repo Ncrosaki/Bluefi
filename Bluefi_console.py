@@ -9,7 +9,11 @@ import threading
 import atexit
 import serial
 
-PORT = "/dev/ttyUSB0"
+try:
+    from serial.tools import list_ports
+except ImportError:
+    list_ports = None  # pyserial sin el submodulo tools (muy raro, pero no debe romper el programa)
+
 BAUD = 921600  # Coincide con el nuevo Serial.begin(921600) del firmware
 PCAP_OUT = "capture.pcap"
 REDES_TXT_PATH = "redes_detectadas.txt"  # archivo en disco con TODAS las redes vistas hasta ahora
@@ -975,6 +979,91 @@ def read_command_line():
         termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
 
 
+def discover_serial_ports():
+    """
+    Lista los puertos serie que el sistema operativo ve conectados ahora
+    mismo (funciona igual en Linux, macOS y Windows gracias a pyserial).
+    Si el submodulo list_ports no esta disponible por algun motivo, se
+    devuelve una lista vacia en vez de reventar el programa.
+
+    FILTRO: en Linux, el driver de UART clasico (8250/16550) crea de
+    entrada /dev/ttyS0 .. /dev/ttyS31 (o similar) en CASI cualquier
+    instalacion, haya o no hardware serial real conectado -- son un
+    resabio de los puertos COM de PCs antiguas. pyserial los lista igual
+    porque el nodo existe en /dev, pero no hay nada real respondiendo ahi
+    (por eso su descripcion sale "n/a"). Un adaptador USB-serial de
+    verdad (CP2102, CH340, FTDI, etc., que es como se conecta cualquier
+    placa ESP32) SIEMPRE trae un VID/PID (identificador USB de
+    fabricante/producto); estos ttySN fantasma, nunca. Se descartan los
+    puertos sin VID/PID para no inundar el menu con decenas de entradas
+    que nunca van a funcionar.
+    """
+    if list_ports is None:
+        return []
+    try:
+        all_ports = list_ports.comports()
+    except Exception:
+        return []
+    real_ports = [p for p in all_ports if getattr(p, "vid", None) is not None]
+    return sorted(real_ports, key=lambda p: p.device)
+
+
+def pick_serial_port():
+    """
+    Decide que puerto usar, pensado para que el programa "simplemente
+    funcione" al bajarlo de GitHub en cualquier maquina, sin que nadie
+    tenga que tocar el codigo:
+
+      - Si se paso una ruta por linea de comandos (como ya se hacia
+        antes: `python3 Bluefi_console.py /dev/ttyUSB0`), se respeta tal
+        cual, sin escanear nada. Esto sigue andando exactamente igual que
+        siempre.
+      - Si NO se paso nada, se escanean los puertos serie conectados:
+          * Ninguno encontrado -> se avisa y se sale (no hay nada a que
+            conectarse; no tiene sentido adivinar una ruta).
+          * Uno solo -> se usa automaticamente, sin preguntar nada: es
+            el caso tipico (solo el ESP32 conectado).
+          * Varios -> se muestra un mini menu numerado para elegir cual
+            es el dispositivo correcto (por ejemplo, si tambien hay un
+            mouse/teclado inalambrico USB u otra placa conectada).
+
+    Esto se ejecuta ANTES de abrir la conexion serie y ANTES de arrancar
+    cualquier hilo de fondo, asi que un simple input() bloqueante aca es
+    perfectamente seguro: todavia no hay nadie mas escribiendo a la
+    terminal que pueda chocar con el.
+    """
+    if len(sys.argv) > 1:
+        return sys.argv[1]
+
+    ports = discover_serial_ports()
+
+    if not ports:
+        print("[PY] No se encontro ningun puerto serie conectado.")
+        print(f"[PY] Conecta el dispositivo, o indica la ruta manualmente:")
+        print(f"[PY]   python3 {sys.argv[0]} /dev/ttyUSB0   (Linux/macOS)")
+        print(f"[PY]   python3 {sys.argv[0]} COM3           (Windows)")
+        sys.exit(1)
+
+    if len(ports) == 1:
+        chosen = ports[0].device
+        print(f"[PY] Puerto serie detectado: {chosen} ({ports[0].description}). Usando automaticamente.")
+        return chosen
+
+    print("[PY] Se encontraron varios puertos serie conectados:")
+    for i, p in enumerate(ports, start=1):
+        print(f"  [{i}] {p.device}  -  {p.description}")
+    while True:
+        choice = input("Elegi un numero de la lista (o escribi una ruta manual) > ").strip()
+        if not choice:
+            continue
+        if choice.isdigit() and 1 <= int(choice) <= len(ports):
+            return ports[int(choice) - 1].device
+        # No es un numero valido de la lista: se interpreta como una ruta
+        # escrita a mano (por si el dispositivo correcto no aparecio en el
+        # escaneo por algun motivo, p.ej. permisos).
+        return choice
+
+
 def main():
     global live_scan_mode, live_client_mode, last_rendered_lines, last_block_no_newline, waiting_command_finish
     global scan_refresh_count, last_scan_time_str, current_ui_menu, menu_loaded_for_state
@@ -987,12 +1076,12 @@ def main():
     # medias.
     atexit.register(disable_status_region)
 
-    port = sys.argv[1] if len(sys.argv) > 1 else PORT
+    port = pick_serial_port()
     try:
         ser = serial.Serial(port, BAUD, timeout=0.2)
     except serial.SerialException as e:
         print(f"[PY] No se pudo abrir {port}: {e}")
-        print("[PY] Cierra el Monitor serie de Arduino IDE o revisa el puerto.")
+        print("[PY] Cierra el Monitor serie de Arduino IDE o revisa el puerto, o prueba otro de la lista.")
         sys.exit(1)
 
     time.sleep(0.4)
