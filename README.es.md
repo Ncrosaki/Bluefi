@@ -1,10 +1,10 @@
+> ⚠️ **AVISO LEGAL:** Esta herramienta se ofrece estrictamente con fines educativos y de pruebas de seguridad autorizadas (por ejemplo, tareas de laboratorio universitario, tu propio hardware/redes, o entornos para los que tengas autorización explícita por escrito). El autor **no asume ninguna responsabilidad** por el mal uso, daños, actividad ilegal o consecuencias derivadas del uso de este software por parte de terceros. Al descargar, compilar, flashear o ejecutar este proyecto, **tú** asumes toda la responsabilidad de que tu uso sea legal y esté autorizado donde te encuentres.
+
 # Bluefi
 
 **[English](README.md) | [Español](README.es.md)**
 
 Firmware personalizado para ESP32 y su consola de Python complementaria, para trabajo de laboratorio de seguridad inalambrica en 2.4 GHz: reconocimiento WiFi y ataques de deautenticacion/beacon spam, ademas de jamming de la banda de Bluetooth/2.4 GHz usando un par de radios nRF24L01. Construido desde cero despues de que el hardware objetivo resultara incompatible con el firmware Marauder.
-
-> **Aviso:** Este proyecto fue construido para una tarea de laboratorio universitario de ciberseguridad, contra hardware y redes que el autor controlaba o estaba autorizado a probar. La deautenticacion, el beacon spam y el jamming de RF son ilegales contra redes o dispositivos que no sean tuyos o para los que no tengas autorizacion explicita por escrito, en la mayoria de las jurisdicciones. Uso bajo tu propio riesgo y responsabilidad.
 
 ---
 
