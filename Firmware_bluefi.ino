@@ -1121,7 +1121,7 @@ void printMainMenu() {
   Serial.println("██████╔╝███████╗╚██████╔╝███████╗██║     ██║");
   Serial.println("╚═════╝ ╚══════╝ ╚═════╝ ╚══════╝╚═╝     ╚═╝");
   Serial.println("==========================================");
-  Serial.println("   Version : 1.3");
+  Serial.println("   Version : 1.4");
   Serial.println("   Autor   : ncrosaki");
   Serial.println("   GitHub  : https://github.com/Ncrosaki");
   Serial.println("==========================================");
