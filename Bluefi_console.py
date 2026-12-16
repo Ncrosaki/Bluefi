@@ -1,3 +1,4 @@
+import os
 import re
 import sys
 import time
@@ -14,9 +15,34 @@ try:
 except ImportError:
     list_ports = None  # pyserial sin el submodulo tools (muy raro, pero no debe romper el programa)
 
-BAUD = 921600  # Coincide con el nuevo Serial.begin(921600) del firmware
+BAUD = 921600  # Baud de operacion normal en modo SCRIPT (el firmware arranca
+                # siempre a 115200 y sube a esto recien despues de elegir modo;
+                # ver confirm_bluefi_device()/main() para el detalle del handshake)
 PCAP_OUT = "capture.pcap"
 REDES_TXT_PATH = "redes_detectadas.txt"  # archivo en disco con TODAS las redes vistas hasta ahora
+
+# Mensajes de motivo cuando un puerto NO se confirma como Bluefi (usado tanto
+# en la busqueda automatica como en la eleccion manual con ruta por argumento).
+REASON_MSG = {
+    "busy": "Puerto en uso por otro programa (la consola serie de la pagina web, otra terminal, el Monitor Serie del IDE, etc).",
+    "no_response": "Firmware de Bluefi no cargado en ese puerto.",
+}
+
+# Cada cuanto se vuelve a pedir el estado actual, sistema, tarjetas NRF,
+# HSPI y VSPI mientras se esta parado en el menu BT, sin que el usuario
+# tenga que pedirlo a mano. Ver bt_status_poller() mas abajo.
+BT_POLL_INTERVAL = 60.0
+# Comando unificado ('r'): consulta estado actual, sistema, tarjetas NRF,
+# HSPI y VSPI (unifica 'e' y 'r').
+BT_STATUS_POLL_COMMANDS = [b"r"]
+
+
+class SerialDisconnected(Exception):
+    """Señal interna: se detecto que se perdio la conexion serie mientras
+    se esperaba un comando del usuario (ver read_command_line() y el bucle
+    principal en main())."""
+    pass
+
 
 capturing_hex = False
 hex_chunks = []
@@ -42,8 +68,16 @@ live_client_mode = False
 
 current_ui_menu = "MAIN"  # "MAIN", "WIFI", "BT"
 menu_loaded_for_state = False
-# Modo de consola que el ESP32 reporta tener activo (ver 'modo'/NVS en el
-# firmware). True = SCRIPT: el ESP32 ya NO imprime los menus completos de
+# Hasta que momento (time.monotonic()) hay que SEGUIR TRAGANDO lineas nuevas
+# sin imprimirlas, justo despues de volver a MAIN con 'z'. Ver la nota junto
+# a "REGRESANDO AL MENU PRINCIPAL" en serial_reader() para el por que.
+suppress_banner_until = 0.0
+# Bandera para limpiar la terminal una vez que llego el primer bloque de
+# estado/HSPI/VSPI/estado al entrar a BT, dejando la terminal limpia con el menu.
+bt_initial_clear_pending = False
+bt_initial_clear_deadline = 0.0
+# Modo de consola que el ESP32 reporta tener activo (ver la tecla 'M'/NVS
+# en el firmware). True = SCRIPT: el ESP32 ya NO imprime los menus completos de
 # WIFI/BT automaticamente al entrar a esos modos, asi que este script no
 # debe forzarlos con 'menu'/'m' (eso reintroduciria el choque de menus que
 # el modo SCRIPT existe para evitar). False = NATIVO: comportamiento de
@@ -51,6 +85,10 @@ menu_loaded_for_state = False
 # uso principal de este script), se corrige apenas se confirma el puerto.
 remote_script_mode = True
 MODE_STATUS_RE = re.compile(r"\[MODO\]\s+Activo:\s*(SCRIPT|NATIVO)", re.IGNORECASE)
+# Ya no existe el estado PENDIENTE: el ESP32 ya no tiene selector que
+# contestar. Siempre reporta el modo REALMENTE activo ahora mismo (NATIVO
+# al arrancar o tras 'script_off'; SCRIPT tras 'script_on'). Ver
+# confirm_bluefi_device() y el handshake automatico en main().
 BLUEFI_ID_MODE_RE = re.compile(r"BLUEFI_ID_OK\s+(SCRIPT|NATIVO)", re.IGNORECASE)
 last_rendered_lines = 0
 # Si el ultimo bloque dibujado termino SIN salto de linea final (el cursor se
@@ -98,6 +136,21 @@ lock = threading.Lock()
 draw_lock = threading.Lock()
 stop_event = threading.Event()
 returned_to_main_event = threading.Event()
+# Se activa cuando se detecta que se perdio la conexion serie (desenchufado,
+# puerto caido, etc.) EN MEDIO de una sesion -- distinto de stop_event, que
+# significa "el usuario quiere cerrar el programa entero". Mientras este
+# evento este activo, todos los hilos de la sesion actual se apagan solos y
+# main() entra en un bucle de reconexion (ver wait_for_reconnect()).
+disconnected_event = threading.Event()
+# True solo mientras el programa esta genuinamente cerrandose (comando
+# q/exit/salir, o Ctrl-C/EOF): evita que el aviso "REGRESANDO AL MENU
+# PRINCIPAL" del ESP32 dispare el menu simple de MAIN justo antes de salir.
+shutting_down = False
+# True mientras un hilo de fondo (bt_status_poller) esta pidiendo el estado
+# de las tarjetas por su cuenta: el texto que responde el ESP32 se sigue
+# parseando con las regex de estado como siempre, pero NO se imprime en
+# pantalla (ver el fallback final de impresion en serial_reader).
+auto_poll_active = False
 
 # BAR_ACTIVE: si las filas 1-2 de la terminal estan actualmente "reservadas"
 # para la barra de estado fija + su linea de marco (ver
@@ -114,7 +167,9 @@ returned_to_main_event = threading.Event()
 # sola vez al entrar a WIFI/BT y se desactiva UNA sola vez al volver a MAIN
 # o al cerrar el programa — nunca en medio de una sesion ya abierta.
 BAR_ACTIVE = False
-BAR_ROWS = 2  # fila 1: texto de estado: fila 2: linea de marco ("-----")
+BAR_ROWS = 2  # fila 1: texto de estado; fila 2: linea de marco ("-----")
+STATUS_REGION_SUPPORTED = True
+STATUS_REGION_AUTO_DISABLED = False
 
 BOLD = "\033[1m"
 FG_RED = "\033[31m"
@@ -135,11 +190,10 @@ CLIENT_ROW_RE = re.compile(
 # Estado en vivo (linea de estado arriba del prompt) — SOLO LECTURA PASIVA.
 #
 # Estas lineas ya las imprime el firmware por su cuenta tras cada comando
-# WIFI (printWifiStatusLine) o BT ('e'/'r' -> printBtStatus/printRadioStatus).
-# El script NUNCA manda nada extra al ESP32 para refrescar esto: solo
-# cachea lo ultimo que llego y redibuja la linea con eso. Si el ESP32 no ha
-# mandado una actualizacion reciente, la linea lo indica ("sin datos aun" o
-# la hora de la ultima actualizacion) en vez de inventarse un dato nuevo.
+# WIFI (printWifiStatusLine) o BT ('r' -> estado actual, sistema,
+# tarjetas NRF, HSPI y VSPI). El script NUNCA manda nada extra al ESP32
+# para refrescar esto, salvo bt_status_poller() en BT cada BT_POLL_INTERVAL
+# segundos con 'r' (cuya salida cruda no se imprime en pantalla).
 # ---------------------------------------------------------------------------
 wifi_status = {"ssid": "--", "bssid": "--", "ch": "-", "cliente": "--", "activo": "ninguno", "ts": None}
 bt_status = {"tx": "DETENIDA (IDLE / OFF)", "modo": "-", "canal": "-", "hspi": "?", "vspi": "?", "ts": None}
@@ -174,6 +228,25 @@ def term_height(default=24):
         return default
 
 
+def clear_visible_screen():
+    """
+    Limpia el area visible respetando las filas 1-2 si la barra de estado
+    DECSTBM esta activa.
+    """
+    global last_rendered_lines, last_block_no_newline
+    with lock:
+        last_rendered_lines = 0
+        last_block_no_newline = False
+    if not IS_TTY:
+        return
+    with draw_lock:
+        if BAR_ACTIVE and STATUS_REGION_SUPPORTED:
+            sys.stdout.write(f"\033[{BAR_ROWS + 1};1H\033[J")
+        else:
+            sys.stdout.write("\033[2J\033[H")
+        sys.stdout.flush()
+
+
 # ---------------------------------------------------------------------------
 # Primitiva UNICA de redibujado en pantalla.
 #
@@ -193,8 +266,6 @@ def redraw_block(lines, keep_cursor_on_last_line=False):
     global last_rendered_lines, last_block_no_newline
 
     if not IS_TTY:
-        # Sin terminal real (redirigido a archivo, etc.): nada de ANSI,
-        # simplemente se imprime todo en orden, como un log plano.
         with lock:
             sys.stdout.write("\n".join(lines) + "\n")
             sys.stdout.flush()
@@ -263,36 +334,53 @@ def build_status_bar_text():
     return f"{BOLD}{color}{text}{RESET}"
 
 
+def _terminal_supports_decstbm() -> bool:
+    term = os.environ.get("TERM", "").lower()
+    if not IS_TTY or term in ("", "dumb", "unknown"):
+        return False
+    rows = term_height()
+    cols = term_width()
+    if rows < 10 or cols < 40:
+        return False
+    return True
+
+
 def enable_status_region():
     """
     Reserva las filas 1-2 de la terminal para la barra (fila 1: texto;
     fila 2: linea de marco "-----"), usando una region de scroll (DECSTBM):
     todo lo que se escriba normalmente (prompt, lineas del ESP32) a partir
-    de ahora se desplaza SOLO desde la fila 3 en adelante. Las filas 1-2
-    quedan totalmente aparte, y nunca se ven afectadas por el scroll normal
-    ni se mezclan con el.
-
-    Se llama UNA sola vez al entrar a WIFI/BT (nunca en medio de una
-    sesion ya en curso: ver la nota junto a BAR_ACTIVE mas arriba).
+    de ahora se desplaza SOLO desde la fila 3 en adelante. Si el terminal no
+    soporta bien DECSTBM o ocurre un error, se auto-desactiva de forma
+    segura para no producir glitches visuales.
     """
-    global BAR_ACTIVE
-    if not IS_TTY or BAR_ACTIVE:
+    global BAR_ACTIVE, STATUS_REGION_SUPPORTED, STATUS_REGION_AUTO_DISABLED
+    if BAR_ACTIVE:
         return
+    if not STATUS_REGION_SUPPORTED or not _terminal_supports_decstbm():
+        BAR_ACTIVE = False
+        return
+
     rows = term_height()
-    if rows < 10:
-        return  # terminal demasiado chica: no vale la pena, se deja sin barra
-    with draw_lock:
-        sys.stdout.write(f"\033[{BAR_ROWS + 1};{rows}r")  # region: fila 3..rows
-        sys.stdout.write(f"\033[{BAR_ROWS + 1};1H")       # cursor al tope de esa region
-        # El marco (fila 2) es estatico: se dibuja una sola vez aqui, no
-        # hace falta refrescarlo en cada tick.
-        sys.stdout.write(f"\033[2;1H\033[2K{'-' * term_width()}")
-        sys.stdout.write(f"\033[{BAR_ROWS + 1};1H")
-        sys.stdout.flush()
-    BAR_ACTIVE = True
+    try:
+        with draw_lock:
+            sys.stdout.write(f"\033[{BAR_ROWS + 1};{rows}r")  # region: fila 3..rows
+            sys.stdout.write(f"\033[{BAR_ROWS + 1};1H")       # cursor al tope de esa region
+            sys.stdout.write(f"\033[2;1H\033[2K{'-' * term_width()}")
+            sys.stdout.write(f"\033[{BAR_ROWS + 1};1H")
+            sys.stdout.flush()
+        BAR_ACTIVE = True
+    except Exception:
+        STATUS_REGION_SUPPORTED = False
+        STATUS_REGION_AUTO_DISABLED = True
+        BAR_ACTIVE = False
+        try:
+            disable_status_region(force=True)
+        except Exception:
+            pass
 
 
-def disable_status_region():
+def disable_status_region(force: bool = False):
     """
     Libera las filas 1-2 (borra lo que tuvieran) y devuelve la terminal a
     su comportamiento normal de scroll de pantalla completa. Se llama al
@@ -301,34 +389,44 @@ def disable_status_region():
     despues de que el script termino.
     """
     global BAR_ACTIVE
-    if not IS_TTY or not BAR_ACTIVE:
+    if not IS_TTY or (not BAR_ACTIVE and not force):
+        BAR_ACTIVE = False
         return
+
     rows = term_height()
-    with draw_lock:
-        sys.stdout.write("\033[1;1H\033[2K")  # limpia la fila de texto
-        sys.stdout.write("\033[2;1H\033[2K")  # limpia la fila de marco
-        sys.stdout.write("\033[r")            # resetea la region a pantalla completa
-        sys.stdout.write(f"\033[{rows};1H")
-        sys.stdout.flush()
-    BAR_ACTIVE = False
+    try:
+        with draw_lock:
+            sys.stdout.write("\033[r")            # resetea la region a pantalla completa
+            sys.stdout.write("\033[1;1H\033[2K")  # limpia la fila de texto
+            sys.stdout.write("\033[2;1H\033[2K")  # limpia la fila de marco
+            sys.stdout.write(f"\033[{rows};1H")
+            sys.stdout.flush()
+    except Exception:
+        pass
+    finally:
+        BAR_ACTIVE = False
 
 
 def draw_status_bar(text):
     """
-    Escribe `text` en la fila 1 SIN mover el cursor real del programa:
-    guarda la posicion del cursor, salta a la fila 1, limpia y escribe, y
-    regresa el cursor a donde estaba. Si BAR_ACTIVE es False (no se llamo
-    enable_status_region, p.ej. porque estamos en MAIN), no hace nada.
+    Escribe `text` en la fila 1 SIN mover el cursor real del programa.
+    Si falla, auto-desactiva la region de forma segura.
     """
-    if not IS_TTY or not BAR_ACTIVE:
+    global BAR_ACTIVE, STATUS_REGION_SUPPORTED, STATUS_REGION_AUTO_DISABLED
+    if not IS_TTY or not BAR_ACTIVE or not STATUS_REGION_SUPPORTED:
         return
-    with draw_lock:
-        sys.stdout.write("\0337")      # guarda posicion de cursor
-        sys.stdout.write("\033[1;1H")  # va a la fila 1
-        sys.stdout.write("\033[2K")
-        sys.stdout.write(text)
-        sys.stdout.write("\0338")      # restaura posicion de cursor
-        sys.stdout.flush()
+    try:
+        with draw_lock:
+            sys.stdout.write("\033[s")      # guarda posicion de cursor
+            sys.stdout.write("\033[1;1H")  # va a la fila 1
+            sys.stdout.write("\033[2K")
+            sys.stdout.write(text)
+            sys.stdout.write("\033[u")      # restaura posicion de cursor
+            sys.stdout.flush()
+    except Exception:
+        BAR_ACTIVE = False
+        STATUS_REGION_SUPPORTED = False
+        STATUS_REGION_AUTO_DISABLED = True
 
 
 def refresh_status_bar():
@@ -341,18 +439,11 @@ def refresh_status_bar():
     """
     with lock:
         menu_now = current_ui_menu
-    # NOTA: ya NO se excluye el modo en vivo de scan/list aqui. La barra se
-    # activa una sola vez al entrar a WIFI/BT y se queda activa durante
-    # TODA la sesion, incluyendo scan/list — apagarla y prenderla de nuevo
-    # a mitad de una sesion es exactamente lo que causaba el "menu cortado"
-    # (el cursor se reubica al reactivar la region). Las tablas de
-    # render_live_scan/render_live_clients ya quedan contenidas dentro del
-    # area de scroll (filas 3 en adelante), asi que conviven bien con la
-    # barra fija sin tocarla.
-    show = STATUS_BAR_ENABLED and menu_now in ("WIFI", "BT")
+    show = STATUS_BAR_ENABLED and menu_now in ("WIFI", "BT") and STATUS_REGION_SUPPORTED
     if show:
         enable_status_region()
-        draw_status_bar(build_status_bar_text())
+        if BAR_ACTIVE:
+            draw_status_bar(build_status_bar_text())
     else:
         disable_status_region()
 
@@ -364,13 +455,6 @@ def emit(new_lines=None):
     NO vive aqui: vive aparte, fija en la fila 1 (ver refresh_status_bar),
     asi que esta funcion solo se preocupa de una sola linea real: el
     prompt.
-
-      1) Si hay `new_lines` (una linea que llego del ESP32, un mensaje de
-         pcap, etc.), se borra el prompt actual y se imprime ese contenido
-         CON salto de linea final, quedando confirmado en el scroll normal
-         para siempre.
-      2) Se vuelve a dibujar el prompt, fresco, con lo que el usuario lleva
-         escrito hasta ahora.
     """
     if any_live_mode():
         return
@@ -388,6 +472,19 @@ def emit(new_lines=None):
 
         sys.stdout.write(f"[{menu_now}] > {buf_snapshot}")
         sys.stdout.flush()
+
+
+def handle_disconnect(msg="[PY] Se perdio la conexion con el ESP32."):
+    global last_rendered_lines, last_block_no_newline
+    if disconnected_event.is_set():
+        return
+    disconnected_event.set()
+    with draw_lock:
+        sys.stdout.write("\n" + msg + "\n")
+        sys.stdout.flush()
+    with lock:
+        last_rendered_lines = 0
+        last_block_no_newline = False
 
 
 def render_live_scan(rows, ch, mode_label, refresh_num, ts_str):
@@ -427,13 +524,57 @@ def render_live_clients(rows, ch):
 
 
 def status_bar_updater():
-    # Hilo de SOLO redibujado: nunca escribe al puerto serie. Refresca la
-    # barra fija (fila 1) cada 0.5s para que el reloj / "hace cuanto" se vea
-    # vivo aunque no llegue nada nuevo del ESP32. Ya NO toca el prompt (ese
-    # vive en el scroll normal, lo redibuja emit() cuando hace falta).
-    while not stop_event.is_set():
+    while not stop_event.is_set() and not disconnected_event.is_set():
         refresh_status_bar()
         time.sleep(0.5)
+
+
+def bt_status_poller(ser: serial.Serial):
+    """
+    Hilo de SOLO lectura de estado para BT/2.4GHz: pide periodicamente con
+    'r' el estado actual, sistema, tarjetas NRF, HSPI y VSPI. La respuesta
+    se cachea en bt_status igual que si la hubieras pedido vos mismo, pero
+    el texto crudo NUNCA se imprime en pantalla (ver auto_poll_active).
+    """
+    was_in_bt = False
+    next_poll_at = 0.0
+    while not stop_event.is_set() and not disconnected_event.is_set():
+        time.sleep(0.2)
+        with lock:
+            menu_now = current_ui_menu
+            busy = waiting_command_finish or any_live_mode()
+
+        if menu_now != "BT":
+            was_in_bt = False
+            continue
+
+        now = time.monotonic()
+        if not was_in_bt:
+            was_in_bt = True
+            next_poll_at = now + 2.0
+            continue
+
+        if busy or now < next_poll_at:
+            continue
+
+        next_poll_at = now + BT_POLL_INTERVAL
+        _poll_bt_status(ser)
+
+
+def _poll_bt_status(ser: serial.Serial):
+    global auto_poll_active
+    with lock:
+        auto_poll_active = True
+    try:
+        for cmd in BT_STATUS_POLL_COMMANDS:
+            ser.write(cmd + b"\n")
+            ser.flush()
+            time.sleep(0.3)
+    except serial.SerialException:
+        pass
+    finally:
+        with lock:
+            auto_poll_active = False
 
 
 def send_stop_then_scan(ser: serial.Serial):
@@ -487,7 +628,7 @@ def menu_watcher(ser: serial.Serial):
     last_checked_menu = None
     menu_entered_at = time.monotonic()
 
-    while not stop_event.is_set():
+    while not stop_event.is_set() and not disconnected_event.is_set():
         time.sleep(0.05)
         with lock:
             ui = current_ui_menu
@@ -505,10 +646,10 @@ def menu_watcher(ser: serial.Serial):
         #
         # MAIN se excluye del todo: no tiene comando 'menu', asi que forzarlo
         # ahi solo logra que el firmware responda "[AVISO] Elige 'w'..." sin
-        # necesidad (pasa, por ejemplo, si conectas el script a un ESP32 que
-        # ya estaba encendido de antes y el script nunca vio su banner de
-        # arranque). La linea de estado ya te dice que estas en MAIN y que
-        # hacer, asi que no hace falta insistir con nada.
+        # necesidad. El banner inicial de MAIN se pide una sola vez al
+        # conectar/reconectar (ver main()), y el menu simple al volver con
+        # 'z' lo arma el propio script (ver "REGRESANDO AL MENU PRINCIPAL"
+        # en serial_reader) -- ninguno de los dos pasa por aca.
         threshold = MENU_IDLE_DELAY_BT if ui == "BT" else MENU_IDLE_DELAY
         if ui != "MAIN" and not loaded and not live and (time.monotonic() - menu_entered_at >= threshold):
             with lock:
@@ -604,56 +745,70 @@ def serial_reader(ser: serial.Serial):
     global remote_script_mode
     global current_ui_menu, menu_loaded_for_state, waiting_command_finish, last_rx_time
     global last_rendered_lines, last_block_no_newline
+    global consecutive_garbage
+    global suppress_banner_until
+    global bt_initial_clear_pending, bt_initial_clear_deadline
 
-    while not stop_event.is_set():
+    while not stop_event.is_set() and not disconnected_event.is_set():
         try:
             raw = ser.readline()
             if not raw:
                 continue
             line = raw.decode("utf-8", errors="replace")
+
+            # Deteccion de reset con EN (ver el bloque de comentarios junto a
+            # GARBAGE_STRIKES_THRESHOLD mas abajo en el archivo): se revisa
+            # el texto decodificado CRUDO, antes de que clean_terminal_text()
+            # borre los caracteres de reemplazo que son justamente la señal
+            # que se esta buscando.
+            if is_probable_garbage(line):
+                with lock:
+                    consecutive_garbage += 1
+                    strikes = consecutive_garbage
+                if strikes >= GARBAGE_STRIKES_THRESHOLD:
+                    attempt_resync_after_reset(ser)
+                continue  # no tiene sentido parsear basura como si fuera texto valido
+            with lock:
+                consecutive_garbage = 0
+
             clean = clean_terminal_text(line)
             stripped = clean.strip()
             if not stripped:
                 continue
 
+            menu_changed = False
+            returned_to_main_now = False
             with lock:
                 last_rx_time = time.monotonic()
+                prev_ui_menu = current_ui_menu
                 if "MODO WIFI ACTIVADO" in stripped:
                     current_ui_menu = "WIFI"
-                    # Si el ESP32 esta en modo SCRIPT, ya NO va a imprimir el
-                    # menu completo de WIFI por su cuenta (ver scriptMode en
-                    # el firmware) -- se marca como "cargado" de una vez para
-                    # que menu_watcher no lo fuerce con 'menu'. En modo
-                    # NATIVO el menu si llega solo, asi que se sigue
-                    # esperando como antes.
-                    menu_loaded_for_state = remote_script_mode
+                    menu_loaded_for_state = False
+                    bt_initial_clear_pending = False
                 elif "MODO BT / 2.4GHz ACTIVADO" in stripped:
                     current_ui_menu = "BT"
-                    menu_loaded_for_state = remote_script_mode
+                    menu_loaded_for_state = False
+                    bt_initial_clear_pending = True
+                    bt_initial_clear_deadline = time.monotonic() + 1.4
                 elif "REGRESANDO AL MENU PRINCIPAL" in stripped:
                     current_ui_menu = "MAIN"
-                    # El banner de retorno YA es la confirmacion de que el
-                    # prompt de MAIN esta mostrado, asi que se marca aqui
-                    # mismo como cargado (si no, menu_watcher mandaria
-                    # 'menu\n' en bucle mientras estas parado en MAIN).
                     menu_loaded_for_state = True
+                    bt_initial_clear_pending = False
                     live_scan_mode = False
                     live_client_mode = False
                     collecting_scan = False
                     collecting_clients = False
                     returned_to_main_event.set()
+                    returned_to_main_now = True
+                    # Solo si el programa se esta cerrando de verdad (q/exit/
+                    # Ctrl-C, ver stop_and_reset_to_main()) se sigue tragando
+                    # lo que venga por un ratito: asi el banner + menu completo
+                    # del firmware no queda saliendo disparado justo cuando el
+                    # script ya esta por imprimir "Conexion cerrada". En un 'z'
+                    # normal (shutting_down sigue False) no se suprime nada.
+                    if shutting_down:
+                        suppress_banner_until = time.monotonic() + 0.6
                 elif "MENU WIFI" in stripped:
-                    # FIX (desync MAIN/WIFI/BT): este encabezado SOLO lo
-                    # imprime el firmware estando de verdad en modo WIFI.
-                    # Antes solo se marcaba menu_loaded_for_state = True,
-                    # pero current_ui_menu no se corregia. Si el script se
-                    # conecta a un ESP32 que YA estaba en WIFI o BT desde
-                    # antes (sin pasar por el banner ">>> MODO ... ACTIVADO
-                    # <<<"), current_ui_menu se quedaba pegado en "MAIN" para
-                    # siempre, aunque el firmware respondiera como WIFI/BT.
-                    # Corregirlo aqui, usando este encabezado como señal
-                    # confiable, resincroniza al script sin necesidad de
-                    # reiniciar el ESP32.
                     current_ui_menu = "WIFI"
                     menu_loaded_for_state = True
                 elif "MENU CONTROL" in stripped:
@@ -663,18 +818,32 @@ def serial_reader(ser: serial.Serial):
                     current_ui_menu = "MAIN"
                     menu_loaded_for_state = True
 
-            # Cualquiera de los casos de arriba pudo haber cambiado de menu
-            # (o confirmado uno). Se refresca la barra fija aqui mismo para
-            # que aparezca/desaparezca al instante, en vez de esperar hasta
-            # 0.5s al proximo tick de status_bar_updater.
+                menu_changed = (current_ui_menu != prev_ui_menu)
+
             refresh_status_bar()
 
-            # --- Estado en vivo: solo CACHEA. No hace 'continue' aqui: la
-            # --- misma linea sigue su camino normal mas abajo y, al no
-            # --- matchear ningun otro caso especial, termina en el
-            # --- fallback final, que la imprime Y refresca el bloque de
-            # --- estado+prompt EN UNA SOLA LLAMADA A emit(). Asi no hace
-            # --- falta duplicar el redibujado aqui.
+            if menu_changed and IS_TTY:
+                clear_visible_screen()
+                refresh_status_bar()
+
+            if ("MENU WIFI LAB" in stripped or "MENU CONTROL 2.4GHz / BT" in stripped) and IS_TTY:
+                clear_visible_screen()
+                refresh_status_bar()
+
+            # FIX: antes, al volver con 'z', aqui mismo se imprimia SIEMPRE un
+            # menu reducido propio del script ("[PY] Menu principal: ...") y
+            # se suprimian las lineas reales que el firmware mandaba justo
+            # despues -- eso evitaba que el banner + menu completo de
+            # printMainMenu() (ver el firmware) se viera nunca tras un 'z'.
+            # Ahora, en un 'z' normal (shutting_down en False) no se sustituye
+            # ni se suprime nada: el banner + menu real del firmware cae por
+            # el camino normal de impresion mas abajo, igual que cualquier
+            # otra linea. Solo al cerrar de verdad (ver el bloque de arriba)
+            # se usa suppress_banner_until para no dejarlo salir disparado
+            # justo antes del mensaje de "Conexion cerrada".
+            if time.monotonic() < suppress_banner_until:
+                continue
+
             m_wifi_status = WIFI_STATUS_RE.search(stripped)
             if m_wifi_status:
                 ssid_s, bssid_s, ch_s, cli_s, activo_s = m_wifi_status.groups()
@@ -704,10 +873,6 @@ def serial_reader(ser: serial.Serial):
 
             m_consmode = MODE_STATUS_RE.search(stripped)
             if m_consmode:
-                # El ESP32 reporta esto al arrancar (si ya tenia modo
-                # guardado en NVS) y cada vez que el comando 'modo' termina
-                # de elegir uno nuevo -- asi se mantiene sincronizado en
-                # vivo, sin tener que reconectar el script.
                 with lock:
                     remote_script_mode = (m_consmode.group(1).upper() == "SCRIPT")
 
@@ -784,11 +949,6 @@ def serial_reader(ser: serial.Serial):
                     merged = list(accumulated_aps.values())
                 if is_live:
                     render_live_scan(merged, ch_disp, mode_disp, ref_num, ts_disp)
-                # Ya NO se vuelca a disco en cada fila: ahora se guarda UN
-                # bloque completo por ciclo de escaneo (ver abajo, en "Usa
-                # 'red <indice>'"), para que cada bloque guardado tenga
-                # indices consistentes entre si -- nunca una mezcla a medio
-                # escaneo.
                 continue
 
             if "Usa 'red <indice>'" in stripped:
@@ -797,10 +957,6 @@ def serial_reader(ser: serial.Serial):
                     merged = merge_scan_rows(current_scan_rows)
                     scan_refresh_count += 1
                     last_scan_time_str = time.strftime("%H:%M:%S")
-                    # Snapshot de ESTE ciclo de escaneo exacto -- los indices
-                    # aqui son los que el ESP32 tiene vigentes AHORA MISMO
-                    # para 'red <n>'. Se reemplaza entero (nunca se mezcla
-                    # con bloques anteriores), a diferencia de accumulated_aps.
                     last_completed_block_rows = list(current_scan_rows)
                     last_completed_block_ts = last_scan_time_str
                     current_scan_rows = []
@@ -855,8 +1011,28 @@ def serial_reader(ser: serial.Serial):
                     emit(new_lines=lines_out)
                 continue
 
+            # Al entrar a BT, una vez que llegaron las lineas iniciales de estado/HSPI/VSPI
+            # y refrescaron la barra de arriba, limpiamos la terminal para dejarla limpia
+            # con el menu listo.
             with lock:
-                should_print = not any_live_mode()
+                do_bt_clear = False
+                if bt_initial_clear_pending and (
+                    BT_STATUS_CH_RE.search(stripped)
+                    or RADIO_LINE_RE.search(stripped)
+                    or time.monotonic() >= bt_initial_clear_deadline
+                ):
+                    bt_initial_clear_pending = False
+                    do_bt_clear = True
+
+            if do_bt_clear and IS_TTY:
+                refresh_status_bar()
+                clear_visible_screen()
+                refresh_status_bar()
+                emit()
+                continue
+
+            with lock:
+                should_print = not any_live_mode() and not auto_poll_active
                 if should_print:
                     waiting_command_finish = True
             if should_print:
@@ -864,13 +1040,7 @@ def serial_reader(ser: serial.Serial):
 
         except serial.SerialException as e:
             if not stop_event.is_set():
-                with draw_lock:
-                    sys.stdout.write(f"\n[PY] Error de puerto serie: {e}\n")
-                    sys.stdout.flush()
-                    with lock:
-                        last_rendered_lines = 0
-                        last_block_no_newline = False
-                stop_event.set()
+                handle_disconnect(f"[PY] Conexion perdida con el ESP32 ({e}).")
             break
 
 
@@ -892,14 +1062,9 @@ def watch_live_scan(ser: serial.Serial):
     fd = sys.stdin.fileno()
     old_settings = termios.tcgetattr(fd)
     buf = ""
-    # NOTA: ya NO se apaga la barra aqui. Se deja la region de scroll tal
-    # cual estaba (activa, si estamos en WIFI) — la tabla de redes en vivo
-    # ya se dibuja contenida dentro del area de scroll (filas 3 en
-    # adelante), asi que no compite con la barra. Apagarla y prenderla de
-    # nuevo en cada scan era justo lo que causaba el "menu cortado".
     try:
         tty.setcbreak(fd)
-        while not stop_event.is_set():
+        while not stop_event.is_set() and not disconnected_event.is_set():
             with lock:
                 if not live_scan_mode:
                     break
@@ -935,6 +1100,8 @@ def watch_live_scan(ser: serial.Serial):
                     buf = buf[:-1]
                 else:
                     buf += ch
+    except serial.SerialException:
+        handle_disconnect()
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
         refresh_status_bar()
@@ -945,10 +1112,9 @@ def watch_live_clients(ser: serial.Serial):
     fd = sys.stdin.fileno()
     old_settings = termios.tcgetattr(fd)
     buf = ""
-    # NOTA: igual que en watch_live_scan, ya no se apaga la barra aqui.
     try:
         tty.setcbreak(fd)
-        while not stop_event.is_set():
+        while not stop_event.is_set() and not disconnected_event.is_set():
             with lock:
                 if not live_client_mode:
                     break
@@ -984,6 +1150,8 @@ def watch_live_clients(ser: serial.Serial):
                     buf = buf[:-1]
                 else:
                     buf += ch
+    except serial.SerialException:
+        handle_disconnect()
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
         refresh_status_bar()
@@ -996,13 +1164,6 @@ def read_command_line():
     igual que watch_live_scan/watch_live_clients, pero en vez de solo mirar
     si escribiste 'q'/'stop', construye el comando completo en
     pending_input_buf y lo redibuja en pantalla en cada tecla via emit().
-
-    pending_input_buf es una variable GLOBAL que cualquier otro hilo
-    (serial_reader, el tick de la barra, etc.) puede leer. Asi, cuando ese
-    hilo imprime algo nuevo (p.ej. una linea de 'sniff'), lo hace con
-    emit(new_lines=[...]), que automaticamente redibuja el prompt con lo
-    que ya llevabas escrito despues de confirmar esa linea nueva arriba.
-    Tu comando no se pierde ni se corta a la mitad.
     """
     global pending_input_buf, last_rendered_lines, last_block_no_newline
     fd = sys.stdin.fileno()
@@ -1012,7 +1173,7 @@ def read_command_line():
         with lock:
             pending_input_buf = ""
         emit()
-        while not stop_event.is_set():
+        while not stop_event.is_set() and not disconnected_event.is_set():
             rlist, _, _ = select.select([sys.stdin], [], [], 0.1)
             if not rlist:
                 continue
@@ -1026,7 +1187,10 @@ def read_command_line():
                     line = pending_input_buf
                     pending_input_buf = ""
                 with draw_lock:
-                    sys.stdout.write("\n")
+                    if IS_TTY:
+                        sys.stdout.write("\r\033[2K")
+                    else:
+                        sys.stdout.write("\n")
                     sys.stdout.flush()
                     with lock:
                         last_rendered_lines = 0
@@ -1040,32 +1204,14 @@ def read_command_line():
                 with lock:
                     pending_input_buf += data
                 emit()
-            # Teclas de control/escape (flechas, etc.) se ignoran en vez de
-            # meterse como basura en el comando.
+        if disconnected_event.is_set() and not stop_event.is_set():
+            raise SerialDisconnected
         raise EOFError
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
 
 
 def discover_serial_ports():
-    """
-    Lista los puertos serie que el sistema operativo ve conectados ahora
-    mismo (funciona igual en Linux, macOS y Windows gracias a pyserial).
-    Si el submodulo list_ports no esta disponible por algun motivo, se
-    devuelve una lista vacia en vez de reventar el programa.
-
-    FILTRO: en Linux, el driver de UART clasico (8250/16550) crea de
-    entrada /dev/ttyS0 .. /dev/ttyS31 (o similar) en CASI cualquier
-    instalacion, haya o no hardware serial real conectado -- son un
-    resabio de los puertos COM de PCs antiguas. pyserial los lista igual
-    porque el nodo existe en /dev, pero no hay nada real respondiendo ahi
-    (por eso su descripcion sale "n/a"). Un adaptador USB-serial de
-    verdad (CP2102, CH340, FTDI, etc., que es como se conecta cualquier
-    placa ESP32) SIEMPRE trae un VID/PID (identificador USB de
-    fabricante/producto); estos ttySN fantasma, nunca. Se descartan los
-    puertos sin VID/PID para no inundar el menu con decenas de entradas
-    que nunca van a funcionar.
-    """
     if list_ports is None:
         return []
     try:
@@ -1076,174 +1222,245 @@ def discover_serial_ports():
     return sorted(real_ports, key=lambda p: p.device)
 
 
-def confirm_bluefi_device(port_path, timeout=11.0, resend_every=1.0):
-    """
-    Verifica que el dispositivo que hay en 'port_path' es realmente un
-    ESP32 corriendo el firmware de Bluefi, antes de dar la conexion por
-    buena.
-
-    No basta con que el sistema operativo detecte "un puerto serie": eso
-    tambien lo es cualquier otra placa (Arduino, otro ESP32 de otro
-    proyecto, un conversor USB-serial de cualquier cosa). Si esa fuera la
-    unica logica, alguien con dos proyectos conectados a la vez podria
-    terminar hablandole por error al microcontrolador equivocado.
-
-    ADAPTADO al firmware con selector de modo + baud alternante: mientras
-    el ESP32 no tiene un modo de consola ya guardado en NVS (o se volvio a
-    abrir el selector con 'modo'), alterna su propio baud cada 5s entre
-    115200 y 921600. Esta sonda SIEMPRE abre el puerto a 921600 (BAUD fijo
-    de este script), asi que si el primer 'bluefi_id' cae justo en la
-    ventana de 115200, se pierde. En vez de mandarlo una sola vez y
-    esperar, se REENVIA cada `resend_every` segundos mientras se escucha:
-    asi, aunque el primer intento caiga en la ventana equivocada, el
-    siguiente reenvio (como mucho resend_every segundos despues) tiene
-    otra oportunidad de caer dentro de una ventana de 921600. `timeout`
-    por defecto (11s) cubre un ciclo completo de alternancia (10s) mas
-    margen, garantizando que se atrape al menos una ventana correcta
-    incluso en el peor caso (la sonda arranca justo al pasar a 115200).
-
-    Cuando el ESP32 YA tiene un modo fijo guardado (el caso normal tras el
-    primer uso), no hay alternancia: la confirmacion llega casi de
-    inmediato, en el primer o segundo reenvio.
-
-    Devuelve True solo si llega la respuesta fija 'BLUEFI_ID_OK'.
-
-    Nota: un firmware viejo (de antes de esta mejora) simplemente no va a
-    reconocer 'bluefi_id' y no va a responder nada -> esto devuelve False,
-    no lanza una excepcion. El llamador decide que hacer con ese caso
-    (avisar y preguntar, no bloquear de forma dura).
-
-    De paso, si el firmware responde con el modo de consola activo
-    ("BLUEFI_ID_OK SCRIPT"/"BLUEFI_ID_OK NATIVO"), actualiza
-    remote_script_mode YA, antes de que arranque ningun hilo de fondo. Asi
-    menu_watcher nunca llega a forzar un 'menu'/'m' de mas si el ESP32 ya
-    esta en modo SCRIPT desde antes de que este script se conectara. Un
-    firmware viejo (sin el sufijo) deja remote_script_mode en su valor por
-    defecto, sin romper nada.
-    """
-    global remote_script_mode
+def _try_bluefi_id_on_open_port(ser: serial.Serial, timeout=1.5):
     try:
-        probe = serial.Serial(port_path, BAUD, timeout=0.3)
+        ser.reset_input_buffer()
+    except Exception:
+        pass
+    try:
+        ser.write(b"bluefi_id\n")
+        ser.flush()
     except (serial.SerialException, OSError):
-        return False
+        return False, None
+
+    deadline = time.monotonic() + timeout
+    buf = b""
+    while time.monotonic() < deadline:
+        try:
+            chunk = ser.read(256)
+        except (serial.SerialException, OSError):
+            return False, None
+        if chunk:
+            buf += chunk
+            if b"BLUEFI_ID_OK" in buf:
+                m = BLUEFI_ID_MODE_RE.search(buf.decode("utf-8", errors="ignore"))
+                return True, (m.group(1).upper() if m else None)
+    return False, None
+
+
+def _open_serial_reset_to_app(port_path, baud, timeout):
+    ser = serial.Serial(port_path, baud, timeout=timeout)
+    try:
+        ser.dtr = False
+        ser.rts = False
+        time.sleep(0.1)
+        ser.rts = True
+        time.sleep(0.1)
+        ser.rts = False
+    except Exception:
+        pass
+    return ser
+
+
+def confirm_bluefi_device(port_path):
+    try:
+        ser = _open_serial_reset_to_app(port_path, 115200, 0.3)
+    except (serial.SerialException, OSError) as e:
+        msg = str(e).lower()
+        busy = (getattr(e, "errno", None) in (11, 16)) or ("busy" in msg) or ("lock" in msg) or ("unavailable" in msg)
+        return False, None, None, None, ("busy" if busy else "no_response")
 
     try:
-        # Tiempo minimo para que el ESP32 este listo para leer/escribir
-        # (algunas placas se resetean solo con abrir el puerto serie).
-        time.sleep(0.3)
+        time.sleep(1.1)
+
+        ok, mode = _try_bluefi_id_on_open_port(ser, timeout=1.5)
+        if ok:
+            return True, ser, 115200, mode, None
+
+        ser.baudrate = 921600
+        time.sleep(0.1)
+        ok, mode = _try_bluefi_id_on_open_port(ser, timeout=1.5)
+        if ok:
+            return True, ser, 921600, mode, None
+
+        ser.close()
+        return False, None, None, None, "no_response"
+    except Exception:
         try:
-            probe.reset_input_buffer()
+            ser.close()
         except Exception:
             pass
+        return False, None, None, None, "no_response"
 
-        deadline = time.monotonic() + timeout
-        next_send = 0.0  # se manda de una en la primera vuelta del while
-        buf = b""
-        while time.monotonic() < deadline:
-            now = time.monotonic()
-            if now >= next_send:
-                try:
-                    probe.write(b"bluefi_id\n")
-                    probe.flush()
-                except Exception:
-                    pass
-                next_send = now + resend_every
-            chunk = probe.read(256)
-            if chunk:
-                buf += chunk
-                if b"BLUEFI_ID_OK" in buf:
-                    m = BLUEFI_ID_MODE_RE.search(buf.decode("utf-8", errors="ignore"))
-                    if m:
-                        remote_script_mode = (m.group(1).upper() == "SCRIPT")
-                    return True
+
+GARBAGE_STRIKES_THRESHOLD = 3
+consecutive_garbage = 0
+resyncing = False
+
+
+def is_probable_garbage(raw_line: str) -> bool:
+    if not raw_line:
         return False
-    except Exception:
-        return False
+    bad = sum(1 for ch in raw_line if ch == "\ufffd" or (ord(ch) < 32 and ch not in ("\r", "\n", "\t")))
+    return bad > 0 and (bad / len(raw_line)) >= 0.25
+
+
+def reset_cached_remote_state():
+    global current_ui_menu, menu_loaded_for_state, live_scan_mode, live_client_mode
+    global collecting_scan, collecting_clients, waiting_command_finish
+    global last_rendered_lines, last_block_no_newline, bt_initial_clear_pending
+    with lock:
+        current_ui_menu = "MAIN"
+        menu_loaded_for_state = False
+        bt_initial_clear_pending = False
+        live_scan_mode = False
+        live_client_mode = False
+        collecting_scan = False
+        collecting_clients = False
+        waiting_command_finish = True
+        last_rendered_lines = 0
+        last_block_no_newline = False
+        wifi_status.update({"ssid": "--", "bssid": "--", "ch": "-", "cliente": "--", "activo": "ninguno", "ts": None})
+        bt_status.update({"tx": "DETENIDA (IDLE / OFF)", "modo": "-", "canal": "-", "hspi": "?", "vspi": "?", "ts": None})
+    disable_status_region()
+
+
+def attempt_resync_after_reset(ser: serial.Serial):
+    global consecutive_garbage, resyncing
+    with lock:
+        if resyncing:
+            return
+        resyncing = True
+
+    emit(new_lines=["[PY] Posible reset del ESP32 detectado (boton EN) -- resincronizando..."])
+
+    try:
+        try:
+            ser.reset_input_buffer()
+            ser.baudrate = 115200
+            time.sleep(0.2)
+            ser.reset_input_buffer()
+        except (serial.SerialException, OSError):
+            emit(new_lines=["[PY] No se pudo resincronizar: el puerto serie se desconecto."])
+            return
+
+        ok, mode = _try_bluefi_id_on_open_port(ser, timeout=2.0)
+        if not ok:
+            emit(new_lines=[
+                "[PY] No se pudo resincronizar automaticamente (el ESP32 no respondio a 115200).",
+                "[PY] Si el problema sigue, cierra el script ('q') y volve a correrlo.",
+            ])
+            return
+
+        if mode != "SCRIPT":
+            try:
+                ser.write(b"script_on\n")
+                ser.flush()
+                time.sleep(0.3)
+                ser.reset_input_buffer()
+            except (serial.SerialException, OSError):
+                emit(new_lines=["[PY] No se pudo resincronizar: el puerto serie se desconecto."])
+                return
+
+        ser.baudrate = 921600
+        time.sleep(0.1)
+
+        reset_cached_remote_state()
+
+        if IS_TTY:
+            with draw_lock:
+                sys.stdout.write("\033[2J\033[H")
+                sys.stdout.flush()
+        emit(new_lines=["[PY] Resincronizado: ESP32 reiniciado (boton EN) y de vuelta en modo Script @ 921600."])
+        try:
+            ser.write(b"m\n")
+            ser.flush()
+        except (serial.SerialException, OSError):
+            pass
     finally:
-        probe.close()
+        with lock:
+            consecutive_garbage = 0
+            resyncing = False
+
+
+def search_for_bluefi_port():
+    RETRY_WAIT_S = 1.5
+    last_seen_devices = None
+    try:
+        while True:
+            ports = discover_serial_ports()
+
+            if not ports:
+                if last_seen_devices != []:
+                    print("[PY] Ningun puerto serie conectado todavia. Esperando...")
+                last_seen_devices = []
+                time.sleep(RETRY_WAIT_S)
+                continue
+
+            last_seen_devices = [p.device for p in ports]
+
+            confirmed = []
+            for p in ports:
+                ok, ser, baud, mode, reason = confirm_bluefi_device(p.device)
+                if ok:
+                    confirmed.append((p.device, ser, baud, mode))
+                else:
+                    print(f"  [--] {p.device} - {p.description}: {REASON_MSG.get(reason, 'No se pudo confirmar el dispositivo.')}")
+
+            if len(confirmed) == 1:
+                dev, ser, baud, mode = confirmed[0]
+                print(f"[PY] {dev} confirmado como Bluefi ({mode} @ {baud}). Usando automaticamente.")
+                return confirmed[0]
+
+            if len(confirmed) > 1:
+                print("[PY] Mas de un dispositivo respondio como Bluefi. Elegi cual usar:")
+                for i, (dev, ser, baud, mode) in enumerate(confirmed, start=1):
+                    print(f"  [{i}] {dev}  ({mode} @ {baud})")
+                while True:
+                    choice = input("Elegi un numero de la lista > ").strip()
+                    if not choice:
+                        continue
+                    if choice.isdigit() and 1 <= int(choice) <= len(confirmed):
+                        idx = int(choice) - 1
+                        for j, (_, other_ser, _, _) in enumerate(confirmed):
+                            if j != idx and other_ser is not None:
+                                try:
+                                    other_ser.close()
+                                except Exception:
+                                    pass
+                        return confirmed[idx]
+                    print("Opcion invalida.")
+
+            print(f"[PY] Ningun puerto confirmado todavia (ver motivo arriba). Reintentando en {RETRY_WAIT_S:.0f}s... (Ctrl-C para cancelar)")
+            time.sleep(RETRY_WAIT_S)
+    except KeyboardInterrupt:
+        print()
+        return None, None, None, None
 
 
 def pick_serial_port():
-    """
-    Decide que puerto usar, pensado para que el programa "simplemente
-    funcione" al bajarlo de GitHub en cualquier maquina, sin que nadie
-    tenga que tocar el codigo:
-
-      - Si se paso una ruta por linea de comandos (como ya se hacia
-        antes: `python3 Bluefi_console.py /dev/ttyUSB0`), se respeta esa
-        eleccion: es explicita, la hizo la persona a proposito. Aun asi
-        se intenta verificar con 'bluefi_id' y, si no se confirma, se
-        avisa (sin bloquear) por si el firmware todavia no tiene esta
-        mejora cargada.
-      - Si NO se paso nada, se escanean los puertos serie conectados:
-          * Ninguno encontrado -> se avisa y se sale (no hay nada a que
-            conectarse; no tiene sentido adivinar una ruta).
-          * Uno o mas -> en lugar de asumir que el unico puerto (o el
-            primero de la lista) es el ESP32 correcto, cada candidato se
-            prueba con 'bluefi_id' antes de confiar en el. Solo se
-            conecta automaticamente sin preguntar si la verificacion
-            confirma el dispositivo. Si no se puede confirmar ninguno
-            (por ejemplo el firmware es viejo, o el puerto que aparece es
-            de otro proyecto/otra placa), se avisa claramente y se deja
-            elegir a mano en vez de conectarse a ciegas.
-
-    SALIDA MINIMA: con el firmware alternando baud durante el selector de
-    modo, cada candidato puede tardar hasta ~11s en confirmarse (ver
-    confirm_bluefi_device) -- no tiene sentido narrar puerto por puerto
-    mientras eso pasa, asi que solo se informa el resultado final: que
-    puerto quedo confirmado, o la lista a elegir si hace falta.
-
-    Esto se ejecuta ANTES de abrir la conexion serie definitiva y ANTES
-    de arrancar cualquier hilo de fondo, asi que un simple input()
-    bloqueante aca es perfectamente seguro: todavia no hay nadie mas
-    escribiendo a la terminal que pueda chocar con el.
-    """
     if len(sys.argv) > 1:
         manual_port = sys.argv[1]
-        if not confirm_bluefi_device(manual_port):
-            print(f"[PY] AVISO: {manual_port} no respondio como Bluefi (firmware viejo u otro dispositivo).")
-            print("[PY]        Como la ruta se indico a mano, se continua de todas formas.")
-        return manual_port
+        ok, ser, baud, mode, reason = confirm_bluefi_device(manual_port)
+        if ok:
+            print(f"[PY] {manual_port} confirmado como Bluefi ({mode} @ {baud}).")
+        else:
+            print(f"[PY] {manual_port}")
+            print(f"[PY] {REASON_MSG.get(reason, 'No se pudo confirmar el dispositivo.')}")
+            print("[PY] Como la ruta se indico a mano, se continua de todas formas.")
+        return manual_port, ser, baud, mode
 
+    print("[PY] Buscando el ESP32 con Bluefi (Ctrl-C para elegir un puerto a mano)...")
+    dev, ser, baud, mode = search_for_bluefi_port()
+    if dev is not None:
+        return dev, ser, baud, mode
+
+    print("[PY] Busqueda automatica interrumpida. Eleccion manual:")
     ports = discover_serial_ports()
-
     if not ports:
-        print("[PY] No se encontro ningun puerto serie conectado.")
-        print(f"[PY] Conecta el dispositivo, o indica la ruta manualmente:")
-        print(f"[PY]   python3 {sys.argv[0]} /dev/ttyUSB0   (Linux/macOS)")
-        print(f"[PY]   python3 {sys.argv[0]} COM3           (Windows)")
-        sys.exit(1)
+        path = input("No hay ningun puerto detectado ahora mismo. Escribi la ruta a mano (ej: /dev/ttyUSB0, COM3) > ").strip()
+        return path, None, None, None
 
-    # Se prueba cada candidato con el comando de identificacion ANTES de
-    # decidir nada (sin narrar cada intento: ver nota de SALIDA MINIMA
-    # arriba). Nunca se confia en "es el unico puerto" ni en "es el
-    # primero de la lista" por si solo.
-    confirmed = []
-    for p in ports:
-        if confirm_bluefi_device(p.device):
-            confirmed.append(p.device)
-
-    if len(confirmed) == 1:
-        chosen = confirmed[0]
-        print(f"[PY] Puerto confirmado: {chosen}.")
-        return chosen
-
-    if len(confirmed) > 1:
-        print("[PY] Mas de un dispositivo respondio como Bluefi. Elegi cual usar:")
-        for i, dev in enumerate(confirmed, start=1):
-            print(f"  [{i}] {dev}")
-        while True:
-            choice = input("Elegi un numero de la lista (o escribi una ruta manual) > ").strip()
-            if not choice:
-                continue
-            if choice.isdigit() and 1 <= int(choice) <= len(confirmed):
-                return confirmed[int(choice) - 1]
-            return choice
-
-    # Ningun puerto se confirmo: no se conecta a ciegas a nada. Puede ser
-    # un firmware viejo (sin 'bluefi_id' todavia) o puede ser que el unico
-    # puerto visible sea de otro proyecto/otra placa distinta.
-    print("[PY] AVISO: ningun puerto respondio como un ESP32 con el firmware de Bluefi.")
     print("[PY] Puertos serie detectados:")
     for i, p in enumerate(ports, start=1):
         print(f"  [{i}] {p.device}  -  {p.description}")
@@ -1252,223 +1469,255 @@ def pick_serial_port():
         if not choice:
             continue
         if choice.isdigit() and 1 <= int(choice) <= len(ports):
-            return ports[int(choice) - 1].device
-        # No es un numero valido de la lista: se interpreta como una ruta
-        # escrita a mano (por si el dispositivo correcto no aparecio en el
-        # escaneo por algun motivo, p.ej. permisos).
-        return choice
+            return ports[int(choice) - 1].device, None, None, None
+        return choice, None, None, None
+
+
+def wait_for_reconnect():
+    print("[PY] Conexion perdida. Esperando a que el ESP32 vuelva a aparecer (Ctrl-C para salir)...")
+    return search_for_bluefi_port()
 
 
 def main():
     global live_scan_mode, live_client_mode, last_rendered_lines, last_block_no_newline, waiting_command_finish
     global scan_refresh_count, last_scan_time_str, current_ui_menu, menu_loaded_for_state
-    global STATUS_BAR_ENABLED
+    global STATUS_BAR_ENABLED, remote_script_mode, shutting_down
 
-    # Red de seguridad adicional al 'finally' de mas abajo: si el programa
-    # termina de forma anormal (una excepcion no prevista, una señal, etc.)
-    # y el 'finally' no llega a ejecutarse, esto garantiza que la terminal
-    # del usuario no quede con el scroll roto por una region reservada a
-    # medias.
     atexit.register(disable_status_region)
 
-    port = pick_serial_port()
-    try:
-        ser = serial.Serial(port, BAUD, timeout=0.2)
-    except serial.SerialException as e:
-        print(f"[PY] No se pudo abrir {port}: {e}")
-        print("[PY] Cierra el Monitor serie de Arduino IDE o revisa el puerto, o prueba otro de la lista.")
-        sys.exit(1)
+    port, ser, detected_baud, detected_mode = pick_serial_port()
 
-    time.sleep(0.4)
+    is_first_connection = True
+    shutting_down = False
 
-    # IMPORTANTE: los mensajes de bienvenida se imprimen ANTES de arrancar
-    # los hilos de fondo (serial_reader, menu_watcher, status_bar_updater).
-    # Si se arrancaran antes, status_bar_updater podria disparar su primer
-    # emit() (dejando el cursor pegado al final de "[MAIN] > ", sin salto de
-    # linea) justo en medio de estos print(), que no pasan por draw_lock,
-    # resultando en texto pegado tipo "[MAIN] > [PY] Conectado a...". Al
-    # imprimir esto primero (sin hilos corriendo todavia que puedan
-    # interferir) y recien despues arrancar los hilos, se elimina esa
-    # carrera de raiz.
-    with lock:
-        detected_mode = "SCRIPT" if remote_script_mode else "NATIVO"
-    startup_lines = [
-        f"[PY] Conectado a {port} @ {BAUD} ({detected_mode}). 'exit' para salir, 'modo' para cambiar.",
-    ]
-    with lock:
-        waiting_command_finish = True
-    emit(new_lines=startup_lines)
+    while True:
+        if ser is None:
+            open_baud = detected_baud if detected_baud else BAUD
+            try:
+                ser = _open_serial_reset_to_app(port, open_baud, 0.2)
+            except serial.SerialException as e:
+                print(f"[PY] No se pudo abrir {port}: {e}")
+                print("[PY] Cierra el Monitor serie de Arduino IDE o revisa el puerto, o prueba otro de la lista.")
+                sys.exit(1)
+            time.sleep(0.4)
+        else:
+            ser.timeout = 0.2
 
-    threading.Thread(target=serial_reader, args=(ser,), daemon=True).start()
-    threading.Thread(target=menu_watcher, args=(ser,), daemon=True).start()
-    threading.Thread(target=status_bar_updater, daemon=True).start()
+        if detected_mode == "NATIVO":
+            try:
+                ser.write(b"script_on\n")
+                ser.flush()
+                time.sleep(0.3)
+                ser.reset_input_buffer()
+            except serial.SerialException:
+                pass
+            ser.baudrate = 921600
+        with lock:
+            remote_script_mode = True
 
-    try:
-        while not stop_event.is_set():
-            with lock:
-                scan_live = live_scan_mode
-                cli_live = live_client_mode
+        disconnected_event.clear()
+        reset_cached_remote_state()
 
-            if scan_live:
-                watch_live_scan(ser)
-                continue
-            if cli_live:
-                watch_live_clients(ser)
-                continue
+        if not is_first_connection and IS_TTY:
+            sys.stdout.write("\033[2J\033[H")
+            sys.stdout.flush()
 
-            cmd = read_command_line()
-            clean = cmd.strip()
-            low = clean.lower()
+        label = "Conectado" if is_first_connection else "Reconectado"
+        with lock:
+            waiting_command_finish = True
+        emit(new_lines=[f"[PY] {label} a {port} @ {ser.baudrate}. Escribe 'q' o 'exit' para salir."])
 
-            if low in ("exit", "salir", "q"):
+        reader_t = threading.Thread(target=serial_reader, args=(ser,), daemon=True)
+        watcher_t = threading.Thread(target=menu_watcher, args=(ser,), daemon=True)
+        bar_t = threading.Thread(target=status_bar_updater, daemon=True)
+        poller_t = threading.Thread(target=bt_status_poller, args=(ser,), daemon=True)
+        session_threads = (reader_t, watcher_t, bar_t, poller_t)
+        for t in session_threads:
+            t.start()
+
+        try:
+            ser.write(b"m\n")
+            ser.flush()
+        except serial.SerialException:
+            pass
+
+        is_first_connection = False
+
+        try:
+            while not stop_event.is_set() and not disconnected_event.is_set():
+                with lock:
+                    scan_live = live_scan_mode
+                    cli_live = live_client_mode
+
+                if scan_live:
+                    watch_live_scan(ser)
+                    continue
+                if cli_live:
+                    watch_live_clients(ser)
+                    continue
+
+                cmd = read_command_line()
+                clean = cmd.strip()
+                low = clean.lower()
+
+                if low in ("exit", "salir", "q"):
+                    with lock:
+                        waiting_command_finish = False
+                    shutting_down = True
+                    stop_and_reset_to_main(ser)
+                    stop_event.set()
+                    break
+
+                if low in ("clear", "cl"):
+                    clear_visible_screen()
+                    refresh_status_bar()
+                    emit()
+                    continue
+
+                if low in ("barra", "status", "statusbar"):
+                    STATUS_BAR_ENABLED = not STATUS_BAR_ENABLED
+                    msg = "[PY] Barra de estado: ON." if STATUS_BAR_ENABLED else "[PY] Barra de estado: OFF."
+                    emit(new_lines=[msg])
+                    refresh_status_bar()
+                    continue
+
+                if low in ("redes", "redlist", "aps"):
+                    with lock:
+                        rows = list(last_completed_block_rows)
+                        ts = last_completed_block_ts
+                    from_disk = False
+                    if not rows:
+                        disk_block = read_last_block_from_txt()
+                        from_disk = disk_block is not None
+
+                    clear_visible_screen()
+                    refresh_status_bar()
+
+                    if rows:
+                        content = format_scan_block(rows, ts)
+                        header = [f"=== ULTIMO ESCANEO ({ts}) -- indices vigentes para 'red <n>' ==="]
+                    elif from_disk:
+                        content = disk_block
+                        header = [
+                            "=== ULTIMO ESCANEO GUARDADO EN DISCO (de una sesion anterior) ===",
+                            "[PY] AVISO: si el ESP32 ya escaneo de nuevo desde entonces, estos indices",
+                            "[PY]        pueden no coincidir. Haz 'scan' para refrescar antes de 'red <n>'.",
+                        ]
+                    else:
+                        header = []
+                        content = ["(Aun no hay redes guardadas; usa 'scan' primero)"]
+
+                    emit(
+                        new_lines=header
+                        + content
+                        + [f"[PY] Historial completo de todos los escaneos de la sesion: {REDES_TXT_PATH}"]
+                    )
+                    continue
+
                 with lock:
                     waiting_command_finish = False
-                stop_and_reset_to_main(ser)
-                break
+                    ui_menu = current_ui_menu
 
-            if low in ("clear", "cl"):
-                # Limpieza MANUAL de pantalla, solo del lado de la terminal.
-                # No manda nada al ESP32, no toca ningun estado (scan, list,
-                # sniff, pcap, etc.). No borra el scrollback real: \033[2J
-                # solo limpia la pantalla VISIBLE, el historial sigue ahi
-                # si haces scroll hacia arriba.
-                #
-                # Si la barra esta activa, las filas 1-2 estan reservadas
-                # para ella (texto + marco): no se limpian con el resto ni
-                # el cursor vuelve ahi. Se limpia solo el area de scroll
-                # normal (fila 3 en adelante) y se deja que
-                # refresh_status_bar() redibuje la barra en sus filas aparte.
-                with lock:
-                    last_rendered_lines = 0
-                    last_block_no_newline = False
-                if BAR_ACTIVE:
-                    sys.stdout.write(f"\033[{BAR_ROWS + 1};1H\033[J")
-                else:
-                    sys.stdout.write("\033[2J\033[H")
-                sys.stdout.flush()
-                refresh_status_bar()
-                emit()
-                continue
+                try:
+                    if ui_menu == "WIFI" and low == "scan":
+                        clear_visible_screen()
+                        refresh_status_bar()
+                        with lock:
+                            accumulated_aps.clear()
+                            scan_refresh_count = 0
+                            last_scan_time_str = "--:--:--"
+                            live_scan_mode = True
+                            waiting_command_finish = False
+                            last_rendered_lines = 0
+                            last_block_no_newline = False
+                        render_live_scan([], last_scan_ch, last_scan_mode, 0, "--:--:--")
+                        send_stop_then_scan(ser)
+                    elif ui_menu == "WIFI" and low == "list":
+                        clear_visible_screen()
+                        refresh_status_bar()
+                        with lock:
+                            current_client_rows.clear()
+                            live_client_mode = True
+                            waiting_command_finish = False
+                            last_rendered_lines = 0
+                            last_block_no_newline = False
+                        render_live_clients([], last_scan_ch)
+                        ser.write(b"list\n")
+                        ser.flush()
+                    elif low in ("m", "menu") and ui_menu in ("WIFI", "BT"):
+                        # Limpia toda la terminal antes de pedir/mostrar el menu
+                        # tanto en Wi-Fi como en BT.
+                        clear_visible_screen()
+                        refresh_status_bar()
+                        ser.write((clean + "\n").encode("utf-8"))
+                        ser.flush()
+                    elif ui_menu == "BT" and low in ("r", "e"):
+                        # Comando unificado 'r' (y alias 'e' por compatibilidad):
+                        # estado actual, sistema, tarjetas NRF, HSPI y VSPI.
+                        # No reinicia las radios ni borra la pantalla de forma
+                        # intrusiva; solo consulta y actualiza el estado.
+                        ser.write(b"r\n")
+                        ser.flush()
+                    else:
+                        ser.write((clean + "\n").encode("utf-8"))
+                        ser.flush()
+                except serial.SerialException:
+                    handle_disconnect()
 
-            if low in ("barra", "status", "statusbar"):
-                # Comando LOCAL: no se envia nada al ESP32. Solo prende/apaga
-                # la barra fija por si la preferis mas limpia.
-                STATUS_BAR_ENABLED = not STATUS_BAR_ENABLED
-                msg = "[PY] Barra de estado: ON." if STATUS_BAR_ENABLED else "[PY] Barra de estado: OFF."
-                emit(new_lines=[msg])
-                refresh_status_bar()
-                continue
-
-            if low in ("redes", "redlist", "aps"):
-                # Comando LOCAL: no se envia nada al ESP32. Muestra SOLO el
-                # ULTIMO ciclo de escaneo completado (last_completed_block_rows),
-                # nunca una mezcla de escaneos distintos -- asi el indice que
-                # ves aca siempre es el mismo que el ESP32 tiene vigente
-                # ahora mismo para 'red <n>'.
-                #
-                # FIX (bug real reportado): antes esto leia el .txt completo,
-                # que mezclaba el idx MAS RECIENTE conocido por cada BSSID
-                # sin importar de que escaneo viniera -- si entre dos
-                # escaneos el ESP32 reordeno los resultados (cosa que hace
-                # seguido, por RSSI), el numero que aparecia aca ya no
-                # correspondia a lo que 'red <n>' iba a seleccionar.
-                #
-                # El .txt en disco (REDES_TXT_PATH) sigue siendo un historial
-                # COMPLETO y append-only de todos los escaneos de la sesion
-                # (sirve como evidencia/historial); 'redes' solo te ahorra
-                # tener que abrirlo para ver el ultimo.
-                with lock:
-                    rows = list(last_completed_block_rows)
-                    ts = last_completed_block_ts
-                from_disk = False
-                if not rows:
-                    # Nada escaneado todavia EN ESTA sesion del script (por
-                    # ejemplo si se acaba de arrancar). Se cae al ultimo
-                    # bloque que haya en el .txt, con aviso de que puede
-                    # estar desactualizado si el ESP32 ya escaneo de nuevo
-                    # desde que se escribio.
-                    disk_block = read_last_block_from_txt()
-                    from_disk = disk_block is not None
-
-                was_bar_active = BAR_ACTIVE
-                if was_bar_active:
-                    disable_status_region()
-
-                if rows:
-                    content = format_scan_block(rows, ts)
-                    header = [f"=== ULTIMO ESCANEO ({ts}) -- indices vigentes para 'red <n>' ==="]
-                elif from_disk:
-                    content = disk_block
-                    header = [
-                        "=== ULTIMO ESCANEO GUARDADO EN DISCO (de una sesion anterior) ===",
-                        "[PY] AVISO: si el ESP32 ya escaneo de nuevo desde entonces, estos indices",
-                        "[PY]        pueden no coincidir. Haz 'scan' para refrescar antes de 'red <n>'.",
-                    ]
-                else:
-                    header = []
-                    content = ["(Aun no hay redes guardadas; usa 'scan' primero)"]
-
-                emit(new_lines=header + content +
-                     [f"[PY] Historial completo de todos los escaneos de la sesion: {REDES_TXT_PATH}"])
-
-                if was_bar_active:
-                    # Empuja el cursor hasta el fondo REAL de la terminal
-                    # antes de reactivar la region: asi se garantiza que
-                    # todo lo recien impreso ya hizo scroll "de verdad" (y
-                    # por lo tanto quedo en el historial) antes de volver a
-                    # reservar las filas 1-2 para la barra.
-                    rows = term_height()
-                    sys.stdout.write("\n" * rows)
-                    sys.stdout.flush()
-                    refresh_status_bar()
-                continue
-
+        except SerialDisconnected:
+            pass
+        except (KeyboardInterrupt, EOFError):
             with lock:
                 waiting_command_finish = False
-                ui_menu = current_ui_menu  # relectura fresca justo antes de decidir
+            shutting_down = True
+            stop_and_reset_to_main(ser)
+            stop_event.set()
 
-            if ui_menu == "WIFI" and low == "scan":
-                with lock:
-                    accumulated_aps.clear()
-                    scan_refresh_count = 0
-                    last_scan_time_str = "--:--:--"
-                    live_scan_mode = True
-                    waiting_command_finish = False
-                    last_rendered_lines = 0
-                    last_block_no_newline = False
-                render_live_scan([], last_scan_ch, last_scan_mode, 0, "--:--:--")
-                send_stop_then_scan(ser)
-            elif ui_menu == "WIFI" and low == "list":
-                with lock:
-                    current_client_rows.clear()
-                    live_client_mode = True
-                    waiting_command_finish = False
-                    last_rendered_lines = 0
-                    last_block_no_newline = False
-                render_live_clients([], last_scan_ch)
-                ser.write(b"list\n")
-                ser.flush()
-            else:
-                ser.write((clean + "\n").encode("utf-8"))
-                ser.flush()
+        for t in session_threads:
+            t.join(timeout=1.0)
 
-    except (KeyboardInterrupt, EOFError):
-        with lock:
-            waiting_command_finish = False
-        stop_and_reset_to_main(ser)
-    finally:
-        stop_event.set()
-        ser.close()
-        # CRITICO: si la barra sigue activa (region de scroll reservando la
-        # fila 1), hay que liberarla ANTES de salir. Si no, la terminal del
-        # usuario queda con el scroll roto (limitado a partir de la fila 2)
-        # incluso despues de que este script termino.
-        disable_status_region()
-        # Escritura directa (no emit()): el programa ya esta cerrando, no
-        # hace falta redibujar un bloque de estado+prompt despues de esto.
-        with draw_lock:
-            sys.stdout.write("\n[PY] Conexión cerrada.\n")
-            sys.stdout.flush()
+        if stop_event.is_set():
+            break
+
+        try:
+            ser.close()
+        except Exception:
+            pass
+        ser = None
+        detected_baud = None
+        detected_mode = None
+
+        new_port, new_ser, new_baud, new_mode = wait_for_reconnect()
+        if new_port is None:
+            break
+        port, ser, detected_baud, detected_mode = new_port, new_ser, new_baud, new_mode
+
+    reverted_ok = False
+    if ser is not None:
+        try:
+            ser.write(b"script_off\n")
+            ser.flush()
+            time.sleep(0.3)
+            reverted_ok = True
+        except Exception:
+            pass
+        try:
+            ser.close()
+        except Exception:
+            pass
+    disable_status_region(force=True)
+    if reverted_ok:
+        closing_msg = "\n[PY] Conexión cerrada (ESP32 devuelto a NATIVO/115200, listo para Web Serial).\n"
+    elif ser is not None:
+        closing_msg = (
+            "\n[PY] Conexión cerrada. AVISO: no se pudo confirmar que el ESP32 volviera a 115200 "
+            "(¿se desconecto el cable?); si usas Web Serial y no responde, resetealo con el boton EN.\n"
+        )
+    else:
+        closing_msg = "\n[PY] Conexión cerrada.\n"
+    with draw_lock:
+        sys.stdout.write(closing_msg)
+        sys.stdout.flush()
 
 
 if __name__ == "__main__":
