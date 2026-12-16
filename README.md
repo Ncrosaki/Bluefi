@@ -1,11 +1,14 @@
 > ⚠️ **DISCLAIMER:** This tool is provided strictly for educational purposes and authorized security testing (e.g. university lab assignments, your own hardware/networks, or environments you have explicit written permission to test). The author assumes **no responsibility or liability whatsoever** for any misuse, damage, illegal activity, or consequences resulting from the use of this software by any third party. By downloading, compiling, flashing, or running this project, **you** accept full and sole responsibility for ensuring your use is legal and authorized wherever you are.
 
+![Bluefi banner](resourses/banner.svg)
+
 # Bluefi
 
 ## Web Flasher
 
 Flash Bluefi to an ESP32 directly from your browser, no Arduino IDE or esptool install needed: **[ncrosaki.github.io/BluefiInstaller](https://ncrosaki.github.io/BluefiInstaller/)**
 
+Prefer flashing manually with `esptool`? Precompiled binaries (bootloader + partition table + app) are published on the [Releases](https://github.com/Ncrosaki/Bluefi/releases) page of this repo.
 
 **[English](README.md) | [Español](README.es.md)**
 
@@ -17,7 +20,7 @@ A custom ESP32 firmware and companion Python console for 2.4 GHz wireless securi
 
 Bluefi is split into two parts that talk to each other over serial:
 
-- **`Firmware_bluefi.ino`** — runs on the ESP32. Provides a text menu over serial (921600 baud) with two independent modes: a WiFi lab (recon + attacks) and a BT/2.4 GHz jamming mode driven by two external nRF24L01 modules.
+- **`Firmware_bluefi.ino`** — runs on the ESP32. Provides a text menu over serial with two independent modes: a WiFi lab (recon + attacks) and a BT/2.4 GHz jamming mode driven by two external nRF24L01 modules. Boots at 115200 baud in native mode (readable by any serial monitor, including the web flasher's own console) and switches automatically to 921600 baud once `Bluefi_console.py` connects — then drops back to 115200 when the script disconnects (see [Mode switching](#mode-switching) below).
 - **`Bluefi_console.py`** — a Python terminal client that talks to the ESP32 over the serial port. It's not just a passive monitor: it renders live, auto-refreshing tables (airodump-style), keeps a fixed status bar, persists discovered networks to disk, and converts raw packet dumps into real `.pcap` files for Wireshark.
 
 ## Hardware
@@ -66,15 +69,22 @@ This is not a Bluetooth protocol attack — it's wideband RF jamming of the 2.4 
 - `r` — check whether both nRF24 modules respond over SPI (wiring/soldering check)
 - `m` — show the menu
 
+### Mode switching
+
+The firmware always boots in **NATIVO** mode at 115200 baud — the universal default for any serial tool, so the ESP32 is always immediately usable from a plain monitor or the web flasher's console, with no setup step. It never needs a reset or a manual command to get there: nothing is persisted between boots, so power-cycling or reflashing always lands back in this state.
+
+`Bluefi_console.py` upgrades it automatically: on connect, it sends `script_on`, the firmware replies and switches to **SCRIPT** mode @ 921600 baud (fast enough for `hex` dumps to be practical); on exit (including a crash) it sends `script_off` to drop the board back to NATIVO @ 115200, so it's left ready for whoever uses it next.
+
 ### Status reporting
 
 Both modes print a one-line status summary after every command (target network/client/active attack for WiFi; TX state/mode/channel/radio health for BT), which the Python console parses to drive its live status bar — the firmware never has to be polled for this.
 
 ## Python console (`Bluefi_console.py`)
 
-- Serial client at 921600 baud, threaded: a reader thread parses firmware output, a watcher thread nudges the firmware to reprint its menu if it's slow to do so (BT needs extra margin since radio init blocks for ~800ms), and an updater thread keeps the status bar ticking.
+- Serial client, threaded: a reader thread parses firmware output, a watcher thread nudges the firmware to reprint its menu if it's slow to do so (BT needs extra margin since radio init blocks for ~800ms), and an updater thread keeps the status bar ticking.
+- **Automatic mode handshake**: sends `script_on` on connect and `script_off` on exit/crash — see [Mode switching](#mode-switching) above.
 - **Live tables**: WiFi scan and client-list results are redrawn in place (no scrollback spam) while in live mode; press `q` or type `stop` to exit back to the prompt.
-- **Persistent recon**: every network ever seen in a session is accumulated and written to `redes_detectadas.txt` on disk after each new row, independent of the live view — run `redes` to print the full accumulated list with normal scrollback.
+- **Persistent recon, crash-safe history**: every completed scan cycle is appended as its own timestamped block to `redes_detectadas.txt` — nothing is ever overwritten, so the file doubles as a full session history. Run `redes` to print just the most recent block (the one whose indices are still valid for `red <n>` right now), not the whole accumulated file.
 - **Fixed status bar**: top two terminal rows are reserved (via a VT100 scroll region) for a live status line — bold, and colored only by meaning (red = an attack is actually transmitting, blue = recon/auto-refresh running, no color otherwise). Toggle with `barra`.
 - **PCAP reconstruction**: automatically catches the firmware's hex dump, strips non-hex noise, and writes a real `capture.pcap` to disk, ready to open in Wireshark.
 - Local-only commands (never sent to the ESP32): `redes`, `clear`/`cl`, `barra`/`status`, `exit`/`salir`/`q`.
@@ -84,7 +94,7 @@ Both modes print a one-line status summary after every command (target network/c
 ```bash
 python3 Bluefi_console.py /dev/ttyUSB0
 ```
-(defaults to `/dev/ttyUSB0` if no port is given — edit `PORT`/`BAUD` at the top of the script if yours differs)
+(defaults to `/dev/ttyUSB0` if no port is given — edit `PORT` at the top of the script if yours differs)
 
 At the ESP32's main menu, choose `w` for WiFi or `b` for BT. Type `menu`/`m` at any time to reprint the current mode's command list.
 
