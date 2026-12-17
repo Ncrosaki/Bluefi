@@ -3,12 +3,75 @@ import re
 import sys
 import time
 import shutil
-import termios
-import tty
-import select
 import threading
 import atexit
 import serial
+
+
+def is_windows() -> bool:
+    """True en Windows (CMD, PowerShell o Python UCRT64); False en Linux."""
+    return os.name == "nt"
+
+
+IS_WINDOWS = is_windows()
+
+if IS_WINDOWS:
+    import msvcrt
+    # activa las secuencias ANSI en la consola clasica (sin abrir cmd.exe,
+    # que protesta si el script esta en una ruta de red)
+    import ctypes
+    _k32 = ctypes.windll.kernel32
+    _out = _k32.GetStdHandle(-11)
+    _mode = ctypes.c_ulong()
+    if _k32.GetConsoleMode(_out, ctypes.byref(_mode)):
+        _k32.SetConsoleMode(_out, _mode.value | 0x0004)
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+else:
+    import termios
+    import tty
+    import select
+
+
+# --- Teclado: unica parte que cambia segun el sistema ---
+def enter_key_mode(fd):
+    """Modo tecla por tecla. Devuelve lo necesario para restaurarlo."""
+    if IS_WINDOWS:
+        return None  # msvcrt ya lee tecla por tecla
+    old = termios.tcgetattr(fd)
+    tty.setcbreak(fd)
+    return old
+
+
+def restore_key_mode(fd, old):
+    if not IS_WINDOWS:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+def key_available(timeout):
+    if not IS_WINDOWS:
+        return bool(select.select([sys.stdin], [], [], timeout)[0])
+    deadline = time.monotonic() + timeout
+    while True:
+        if msvcrt.kbhit():
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.01)
+
+
+def read_key():
+    if not IS_WINDOWS:
+        return sys.stdin.read(1)
+    ch = msvcrt.getwch()
+    if ch in ("\x00", "\xe0"):  # flechas, F1, etc: se descartan
+        msvcrt.getwch()
+        return "\x00"
+    return ch
+
 
 try:
     from serial.tools import list_ports
@@ -1046,11 +1109,10 @@ def serial_reader(ser: serial.Serial):
 
 def drain_stdin_briefly(fd: int):
     while True:
-        rlist, _, _ = select.select([fd], [], [], 0.02)
-        if not rlist:
+        if not key_available(0.02):
             break
         try:
-            data = sys.stdin.read(1)
+            data = read_key()
             if not data:
                 break
         except Exception:
@@ -1060,17 +1122,15 @@ def drain_stdin_briefly(fd: int):
 def watch_live_scan(ser: serial.Serial):
     global live_scan_mode, last_rendered_lines, last_block_no_newline, waiting_command_finish, last_rx_time
     fd = sys.stdin.fileno()
-    old_settings = termios.tcgetattr(fd)
+    old_settings = enter_key_mode(fd)
     buf = ""
     try:
-        tty.setcbreak(fd)
         while not stop_event.is_set() and not disconnected_event.is_set():
             with lock:
                 if not live_scan_mode:
                     break
-            rlist, _, _ = select.select([sys.stdin], [], [], 0.1)
-            if rlist:
-                ch = sys.stdin.read(1)
+            if key_available(0.1):
+                ch = read_key()
                 if ch in ("q", "Q"):
                     ser.write(b"stop\n")
                     ser.flush()
@@ -1103,24 +1163,22 @@ def watch_live_scan(ser: serial.Serial):
     except serial.SerialException:
         handle_disconnect()
     finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+        restore_key_mode(fd, old_settings)
         refresh_status_bar()
 
 
 def watch_live_clients(ser: serial.Serial):
     global live_client_mode, last_rendered_lines, last_block_no_newline, waiting_command_finish, last_rx_time
     fd = sys.stdin.fileno()
-    old_settings = termios.tcgetattr(fd)
+    old_settings = enter_key_mode(fd)
     buf = ""
     try:
-        tty.setcbreak(fd)
         while not stop_event.is_set() and not disconnected_event.is_set():
             with lock:
                 if not live_client_mode:
                     break
-            rlist, _, _ = select.select([sys.stdin], [], [], 0.1)
-            if rlist:
-                ch = sys.stdin.read(1)
+            if key_available(0.1):
+                ch = read_key()
                 if ch in ("q", "Q"):
                     ser.write(b"stop\n")
                     ser.flush()
@@ -1153,7 +1211,7 @@ def watch_live_clients(ser: serial.Serial):
     except serial.SerialException:
         handle_disconnect()
     finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+        restore_key_mode(fd, old_settings)
         refresh_status_bar()
 
 
@@ -1167,17 +1225,15 @@ def read_command_line():
     """
     global pending_input_buf, last_rendered_lines, last_block_no_newline
     fd = sys.stdin.fileno()
-    old_settings = termios.tcgetattr(fd)
+    old_settings = enter_key_mode(fd)
     try:
-        tty.setcbreak(fd)
         with lock:
             pending_input_buf = ""
         emit()
         while not stop_event.is_set() and not disconnected_event.is_set():
-            rlist, _, _ = select.select([sys.stdin], [], [], 0.1)
-            if not rlist:
+            if not key_available(0.1):
                 continue
-            data = sys.stdin.read(1)
+            data = read_key()
             if data == "":
                 raise EOFError
             if data == "\x03":  # Ctrl-C
@@ -1208,7 +1264,7 @@ def read_command_line():
             raise SerialDisconnected
         raise EOFError
     finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+        restore_key_mode(fd, old_settings)
 
 
 def discover_serial_ports():
@@ -1268,6 +1324,8 @@ def confirm_bluefi_device(port_path):
     except (serial.SerialException, OSError) as e:
         msg = str(e).lower()
         busy = (getattr(e, "errno", None) in (11, 16)) or ("busy" in msg) or ("lock" in msg) or ("unavailable" in msg)
+        if IS_WINDOWS:  # un COM ocupado da "acceso denegado"
+            busy = busy or "denied" in msg or "denegado" in msg
         return False, None, None, None, ("busy" if busy else "no_response")
 
     try:
